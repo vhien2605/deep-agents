@@ -113,20 +113,18 @@ The default here is therefore **600** (`config.DEFAULT_RECURSION_LIMIT`), overri
 
 Raising the budget is not a substitute for terminating: the orchestrator, test-fixer, and coverage-auditor prompts carry explicit stop conditions (missing toolchain, unmeasurable coverage, two iterations with no coverage gain, iteration caps), and a missing `make`/`g++`/`lcov`/`mvn` is reported as `TOOLCHAIN MISSING` — a terminal error the agent is told never to retry.
 
-## Benchmark (`bench/`)
+## Running in Docker (VS Code extension)
 
-`bench/` measures the agent the way the CITYWALK paper measures C++ unit-test generators: one
-agent run per focal method, then compile / execute / cover the result and report per-method
-CSR, EPR, line/branch coverage, and mutation score. It runs inside Docker so the toolchain
-(g++, gcovr, GoogleTest) is pinned:
+By default the extension (`vscode-extension/`) runs the agent inside a Docker image built from the
+root `Dockerfile` (g++, make, lcov, GoogleTest, Python deps), so tests are compiled and measured
+with one fixed Linux toolchain — also on Windows. The repo is mounted at `/app` (so `.env` is read
+from there) and the folder open in VS Code at `/workspace`. The image is built automatically on
+the first message; build it by hand with `docker build -t deepagents-agent .`.
 
-```bash
-docker build -t deepagents-bench -f bench/Dockerfile .
-bench/run-docker.sh run --project data/re2-<sha> --out runs/re2 --sample 30
-```
+Settings: `unittestAgent.runMode` (`docker` | `local`), `unittestAgent.dockerImage`,
+`unittestAgent.dockerPath`, `unittestAgent.repoPath`. Use `local` to run `uv run python -m
+src.chat_server` on the host instead.
 
-See [`bench/README.md`](bench/README.md) for the `discover` / `gen` / `eval` / `report` commands
-and the output columns.
 
 ## Tests
 

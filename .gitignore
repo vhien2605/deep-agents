@@ -26,9 +26,6 @@ htmlcov/
 venv/
 env/
 
-# Downloaded datasets / third-party source trees
-dataset/
-
 # C++ demo build artifacts
 examples/**/test_runner*
 examples/**/*.gc??
@@ -53,13 +50,6 @@ npm-debug.log*
 
 # Agent-generated demo tests (remove this line if you want to commit them)
 examples/demo_calculator/tests/*.cpp
-
-# Third-party source trees cloned for experiments
-data/
-
-# Benchmark sweeps (generated tests, coverage builds, result tables)
-runs/
-bench_generated_tests/
 
 # LaTeX build artefacts: the paper sources are tracked, the output is not.
 paper/**/*.aux

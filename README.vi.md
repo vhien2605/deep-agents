@@ -169,20 +169,18 @@ Vì vậy mặc định ở đây là **600** (`config.DEFAULT_RECURSION_LIMIT`)
 
 Tăng ngân sách không thay thế được việc biết dừng: prompt của orchestrator, test-fixer và coverage-auditor đều có điều kiện dừng tường minh (thiếu toolchain, không đo được coverage, hai vòng liên tiếp không tăng coverage, giới hạn số vòng lặp), còn khi thiếu `make`/`g++`/`lcov`/`mvn` thì tool báo `TOOLCHAIN MISSING` — lỗi cuối, agent được dặn không bao giờ thử lại.
 
-## Benchmark (`bench/`)
+## Chạy trong Docker (extension VS Code)
 
-`bench/` đo agent theo cách bài báo CITYWALK đo các bộ sinh unit test C++: mỗi focal method chạy
-agent một lần, rồi compile / chạy / đo coverage kết quả và báo cáo theo từng method CSR, EPR,
-line/branch coverage và mutation score. Benchmark chạy trong Docker để cố định toolchain
-(g++, gcovr, GoogleTest):
+Mặc định extension (`vscode-extension/`) chạy agent trong image Docker dựng từ `Dockerfile` ở thư
+mục gốc (g++, make, lcov, GoogleTest, các thư viện Python), nên test luôn được build và đo bằng
+một toolchain Linux cố định — kể cả trên Windows. Repo được mount vào `/app` (nên `.env` đọc từ
+đó) và thư mục đang mở trong VS Code được mount vào `/workspace`. Image tự build ở tin nhắn đầu
+tiên; muốn build tay: `docker build -t deepagents-agent .`.
 
-```bash
-docker build -t deepagents-bench -f bench/Dockerfile .
-bench/run-docker.sh run --project data/re2-<sha> --out runs/re2 --sample 30
-```
+Cài đặt: `unittestAgent.runMode` (`docker` | `local`), `unittestAgent.dockerImage`,
+`unittestAgent.dockerPath`, `unittestAgent.repoPath`. Dùng `local` để chạy `uv run python -m
+src.chat_server` trực tiếp trên máy.
 
-Xem [`bench/README.md`](bench/README.md) cho các lệnh `discover` / `gen` / `eval` / `report` và
-ý nghĩa các cột kết quả.
 
 ## Test
 

@@ -62,8 +62,7 @@ def _float_env(name: str, default: float) -> float:
 # Sampling temperature. Defaults to 0 (greedy decoding) so a run is
 # reproducible: with LangChain's own default of 0.7, the same prompt yields a
 # different test file every time and no measurement can be repeated. This also
-# matches the setup used by the CITYWALK evaluation, which the bench/ harness
-# reproduces.
+# matches the setup used by the CITYWALK evaluation.
 #
 # Set LLM_TEMPERATURE=none to omit the parameter entirely: newer Claude models
 # reject any `temperature` with "deprecated for this model".
@@ -73,8 +72,7 @@ LLM_TEMPERATURE: float | None = (
 )
 
 # Per-request timeout. Long enough that a slow completion is waited out rather
-# than retried: a retry costs another full prompt and skews the token totals a
-# benchmark run reports.
+# than retried: a retry costs another full prompt.
 LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 600.0)
 
 
