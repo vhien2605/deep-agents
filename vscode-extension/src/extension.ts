@@ -4,12 +4,46 @@ import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 
+/** Run a command to completion, optionally streaming its output. */
+function runCommand(
+  command: string,
+  args: string[],
+  cwd?: string,
+  onData?: (chunk: string) => void,
+): Promise<{ code: number; out: string }> {
+  return new Promise((resolve) => {
+    let out = "";
+    const proc = cp.spawn(command, args, { cwd });
+    const collect = (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+      onData?.(chunk.toString("utf8"));
+    };
+    proc.stdout.on("data", collect);
+    proc.stderr.on("data", collect);
+    proc.on("error", (err) => resolve({ code: -1, out: err.message }));
+    proc.on("close", (code) => resolve({ code: code ?? -1, out }));
+  });
+}
+
+/** How to start the Python agent: directly with uv, or inside the Docker image. */
+interface Launch {
+  command: string;
+  args: string[];
+  cwd: string;
+  key: string; // changes when the process must be restarted (e.g. another workspace)
+  dockerPath: string;
+  container?: string;
+}
+
 type AgentEvent = { id?: string; type: "ready" | "text" | "tool" | "error" | "done"; text?: string };
 
 /** Owns the Python chat agent process (src/chat_server.py, JSON lines over stdio). */
 class AgentBridge {
   private proc: cp.ChildProcessWithoutNullStreams | undefined;
   private buffer = "";
+  private launched = "";
+  private container: string | undefined;
+  private dockerPath = "docker";
 
   constructor(private readonly output: vscode.OutputChannel, private readonly onEvent: (e: AgentEvent) => void) {}
 
@@ -17,17 +51,26 @@ class AgentBridge {
     return this.proc !== undefined;
   }
 
-  send(request: object, repoPath: string, uvPath: string): void {
+  send(request: object, launch: Launch): void {
+    // The container mounts one workspace; a different folder needs a new one.
+    if (this.proc && this.launched !== launch.key) this.stop();
     if (!this.proc) {
-      this.start(repoPath, uvPath);
+      this.start(launch);
     }
     this.proc!.stdin.write(JSON.stringify(request) + "\n");
   }
 
   stop(): void {
     const proc = this.proc;
+    const container = this.container;
     this.proc = undefined;
+    this.container = undefined;
     if (!proc) return;
+    // Killing the `docker run` client does not stop the container on Windows
+    // (no signal is forwarded), so remove the container by name.
+    if (container) {
+      cp.spawn(this.dockerPath, ["rm", "-f", container], { stdio: "ignore" }).on("error", () => {});
+    }
     // The agent's own children (make, a running test binary) must stop too.
     // On POSIX the agent leads its own process group, so signal the group.
     try {
@@ -38,11 +81,14 @@ class AgentBridge {
     }
   }
 
-  private start(repoPath: string, uvPath: string): void {
-    this.output.appendLine(`Starting agent: ${uvPath} run python -m src.chat_server (cwd ${repoPath})`);
-    const proc = cp.spawn(uvPath, ["run", "python", "-m", "src.chat_server"], {
-      cwd: repoPath,
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
+  private start(launch: Launch): void {
+    this.dockerPath = launch.dockerPath;
+    this.launched = launch.key;
+    this.container = launch.container;
+    this.output.appendLine(`Starting agent: ${launch.command} ${launch.args.join(" ")}`);
+    const proc = cp.spawn(launch.command, launch.args, {
+      cwd: launch.cwd,
+      env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONUTF8: "1" },
       detached: process.platform !== "win32", // own process group, see stop()
     });
     this.proc = proc;
@@ -69,13 +115,14 @@ class AgentBridge {
     proc.stderr.on("data", (chunk: string) => this.output.append(chunk));
     proc.on("error", (err) => {
       if (this.proc === proc) this.proc = undefined; // next message retries the spawn
-      this.onEvent({ type: "error", text: `Cannot start agent (${uvPath}): ${err.message}` });
+      this.onEvent({ type: "error", text: `Cannot start agent (${launch.command}): ${err.message}` });
       this.onEvent({ type: "done" });
     });
     proc.on("exit", (code, signal) => {
       this.output.appendLine(`Agent exited (code ${code}, signal ${signal})`);
       if (this.proc === proc) {
         this.proc = undefined;
+        this.container = undefined;
         this.onEvent({ type: "done" });
       }
     });
@@ -87,7 +134,7 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
   private threadId = crypto.randomUUID();
   private readonly bridge: AgentBridge;
 
-  constructor(private readonly context: vscode.ExtensionContext, output: vscode.OutputChannel) {
+  constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel) {
     this.bridge = new AgentBridge(output, (event) => this.post(event));
   }
 
@@ -101,7 +148,7 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = this.html(view.webview);
     view.webview.onDidReceiveMessage((msg) => {
-      if (msg.type === "send" && typeof msg.text === "string") this.ask(msg.text);
+      if (msg.type === "send" && typeof msg.text === "string") void this.ask(msg.text);
       if (msg.type === "stop") this.stop();
       if (msg.type === "newChat") this.newChat();
       if (msg.type === "ready") this.post({ type: "skills", items: this.skills() });
@@ -127,24 +174,80 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private ask(text: string): void {
-    const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!workspace) {
-      this.post({ type: "error", text: "Open a folder first: the agent looks for projects inside the workspace." });
+  private async ask(text: string): Promise<void> {
+    const fail = (message: string) => {
+      this.post({ type: "error", text: message });
       this.post({ type: "done" });
-      return;
-    }
+    };
+    const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!workspace) return fail("Open a folder first: the agent looks for projects inside the workspace.");
     const repoPath = this.repoPath();
     if (!repoPath) {
-      this.post({
-        type: "error",
-        text: "Set `unittestAgent.repoPath` to the deep-agents repo (the folder containing src/chat_server.py and .env).",
-      });
-      this.post({ type: "done" });
-      return;
+      return fail(
+        "Set `unittestAgent.repoPath` to the deep-agents repo (the folder containing src/chat_server.py and .env).",
+      );
     }
-    const uvPath = vscode.workspace.getConfiguration("unittestAgent").get<string>("uvPath") || "uv";
-    this.bridge.send({ id: crypto.randomUUID(), thread_id: this.threadId, workspace, message: text }, repoPath, uvPath);
+    const config = vscode.workspace.getConfiguration("unittestAgent");
+    const dockerPath = config.get<string>("dockerPath") || "docker";
+    let launch: Launch;
+    let agentWorkspace = workspace;
+    if ((config.get<string>("runMode") || "docker") === "local") {
+      const uvPath = config.get<string>("uvPath") || "uv";
+      launch = {
+        command: uvPath,
+        args: ["run", "python", "-m", "src.chat_server"],
+        cwd: repoPath,
+        key: "local",
+        dockerPath,
+      };
+    } else {
+      const image = config.get<string>("dockerImage") || "deepagents-agent";
+      const problem = await this.ensureImage(dockerPath, image, repoPath);
+      if (problem) return fail(problem);
+      // The agent sees the repo at /app and the user's folder at /workspace.
+      // .env is read from /app, so no key is ever passed on the command line.
+      const container = `unittest-agent-${crypto.randomBytes(4).toString("hex")}`;
+      agentWorkspace = "/workspace";
+      launch = {
+        command: dockerPath,
+        args: [
+          "run", "--rm", "-i", "--init", "--name", container,
+          "-v", `${repoPath}:/app`, "-v", `${workspace}:/workspace`, "-w", "/app",
+          "-e", "PYTHONUNBUFFERED=1", "-e", "PYTHONUTF8=1",
+          "--entrypoint", "python", image, "-m", "src.chat_server",
+        ],
+        cwd: repoPath,
+        key: `docker:${workspace}`,
+        dockerPath,
+        container,
+      };
+    }
+    this.bridge.send(
+      { id: crypto.randomUUID(), thread_id: this.threadId, workspace: agentWorkspace, message: text },
+      launch,
+    );
+  }
+
+  private building: Promise<string | undefined> | undefined;
+
+  /** Resolves to an error message, or undefined when the image is ready to run. */
+  private ensureImage(docker: string, image: string, repoPath: string): Promise<string | undefined> {
+    this.building ??= this.prepareImage(docker, image, repoPath).finally(() => (this.building = undefined));
+    return this.building;
+  }
+
+  private async prepareImage(docker: string, image: string, repoPath: string): Promise<string | undefined> {
+    const daemon = await runCommand(docker, ["version", "--format", "{{.Server.Version}}"]);
+    if (daemon.code !== 0) {
+      return `Docker chưa sẵn sàng (${docker}). Hãy mở Docker Desktop, đợi nó chạy xong rồi gửi lại tin nhắn. ${daemon.out.trim().slice(0, 200)}`;
+    }
+    if ((await runCommand(docker, ["image", "inspect", image])).code === 0) return undefined;
+    this.post({ type: "tool", text: `Lần đầu: đang build image Docker "${image}" (vài phút, xem Output "Unit-test Agent")…` });
+    this.output.appendLine(`Building image ${image} from ${repoPath}`);
+    const build = await runCommand(docker, ["build", "-t", image, "-f", "Dockerfile", "."], repoPath, (chunk) =>
+      this.output.append(chunk),
+    );
+    return build.code === 0 ? undefined : `Build image thất bại (mã ${build.code}). Xem Output "Unit-test Agent".`;
   }
 
   private repoPath(): string | undefined {

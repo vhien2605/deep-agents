@@ -72,6 +72,25 @@
           "type": "string",
           "default": "uv",
           "description": "uv executable used to start the Python agent."
+        },
+        "unittestAgent.runMode": {
+          "type": "string",
+          "enum": [
+            "docker",
+            "local"
+          ],
+          "default": "docker",
+          "description": "docker: run the agent inside the toolchain image (needs Docker). local: run `uv run python -m src.chat_server` on this machine."
+        },
+        "unittestAgent.dockerImage": {
+          "type": "string",
+          "default": "deepagents-agent",
+          "description": "Docker image for runMode=docker. Built automatically from the repo's Dockerfile when missing."
+        },
+        "unittestAgent.dockerPath": {
+          "type": "string",
+          "default": "docker",
+          "description": "docker executable."
         }
       }
     }
