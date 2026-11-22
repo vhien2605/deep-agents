@@ -252,7 +252,11 @@ class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private repoPath(): string | undefined {
     const configured = vscode.workspace.getConfiguration("unittestAgent").get<string>("repoPath")?.trim();
-    const candidate = configured || path.resolve(this.context.extensionPath, "..");
+    // scripts/setup writes repo-path.txt into the extension, so a team member
+    // does not have to set unittestAgent.repoPath by hand.
+    const recorded = path.join(this.context.extensionPath, "repo-path.txt");
+    const fromSetup = fs.existsSync(recorded) ? fs.readFileSync(recorded, "utf8").trim() : "";
+    const candidate = configured || fromSetup || path.resolve(this.context.extensionPath, "..");
     return fs.existsSync(path.join(candidate, "src", "chat_server.py")) ? candidate : undefined;
   }
 

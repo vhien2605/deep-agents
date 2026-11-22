@@ -96,7 +96,7 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p . && cp node_modules/marked/lib/marked.umd.js media/marked.umd.js",
+    "compile": "tsc -p . && node -e \"require('fs').copyFileSync('node_modules/marked/lib/marked.umd.js','media/marked.umd.js')\"",
     "watch": "tsc -watch -p .",
     "package": "npm run compile && vsce package --allow-missing-repository"
   },
