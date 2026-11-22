@@ -22,6 +22,11 @@ from src.chat import create_chat_agent, expand_skill_command, stream_reply
 
 
 def main() -> int:
+    # The extension speaks UTF-8 on both pipes. Without this, Windows opens them
+    # in the ANSI codepage (cp1252) and any emoji or Vietnamese text in a reply
+    # raises UnicodeEncodeError.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     out = sys.stdout
     sys.stdout = sys.stderr
     agents: dict[str, object] = {}
