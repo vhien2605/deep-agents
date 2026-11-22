@@ -26,6 +26,12 @@ htmlcov/
 venv/
 env/
 
+# Benchmark inputs and outputs (datasets, cloned projects, sweeps)
+dataset/
+data/
+runs/
+bench_generated_tests/
+
 # C++ demo build artifacts
 examples/**/test_runner*
 examples/**/*.gc??
@@ -83,4 +89,5 @@ graphify-out/
 vscode-extension/node_modules/
 vscode-extension/out/
 vscode-extension/*.vsix
+vscode-extension/repo-path.txt
 vscode-extension/media/marked.umd.js

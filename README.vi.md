@@ -182,6 +182,31 @@ Cài đặt: `unittestAgent.runMode` (`docker` | `local`), `unittestAgent.docker
 src.chat_server` trực tiếp trên máy.
 
 
+### Cài đặt cho cả nhóm
+
+```bash
+scripts/setup.sh        # Linux / macOS / Git Bash
+scripts\setup.ps1       # Windows PowerShell
+```
+
+Script tạo `.env` từ `.env.example` nếu chưa có (nhớ điền API key), build extension, cài vào
+VS Code, ghi lại vị trí repo (không cần đặt `unittestAgent.repoPath` bằng tay) và build image
+Docker. Cần Node.js 18+, lệnh `code` và Docker. Sau đó reload VS Code, mở thư mục project rồi
+mở view **Unit-test Agent**.
+
+## Benchmark (`bench/`, chỉ để tham khảo)
+
+`bench/` là bộ đánh giá dùng cho phần thực nghiệm: đo agent theo cách bài báo CITYWALK đo các bộ
+sinh unit test C++ (mỗi focal method chạy agent một lần, rồi compile / chạy / đo coverage kết quả
+và báo cáo theo từng method CSR, EPR, line/branch coverage và mutation score). Phần này được giữ
+lại để tham khảo và tái hiện, **không** thuộc extension — extension luôn chạy agent đầy đủ. Xem
+[`bench/README.md`](bench/README.md) cho các lệnh và ý nghĩa các cột; nó có `bench/Dockerfile`
+riêng (clang/llvm-cov, gcovr).
+
+Lưu ý: `TASK_TEMPLATE` của nó quy định từng bước cho một task một hàm và bảo agent dừng khi viết
+xong file, nên không chạy hết quy trình giao việc cho các subagent (dùng dòng delegation do
+`main.py` in ra để kiểm tra mức giao việc).
+
 ## Test
 
 Bộ test chạy offline — không cần LLM, không cần API key:

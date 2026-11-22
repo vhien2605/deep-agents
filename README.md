@@ -126,6 +126,32 @@ Settings: `unittestAgent.runMode` (`docker` | `local`), `unittestAgent.dockerIma
 src.chat_server` on the host instead.
 
 
+### Team setup
+
+```bash
+scripts/setup.sh        # Linux / macOS / Git Bash
+scripts\setup.ps1       # Windows PowerShell
+```
+
+The script creates `.env` from `.env.example` if missing (fill in the API key), builds the
+extension, installs it into VS Code, records where the repo lives (no need to set
+`unittestAgent.repoPath`) and builds the Docker image. It needs Node.js 18+, the `code`
+command and Docker. Afterwards reload VS Code, open a project folder and open the
+**Unit-test Agent** view.
+
+## Benchmark (`bench/`, reference only)
+
+`bench/` is the evaluation harness used for the experiments: it measures the agent the way the
+CITYWALK paper measures C++ unit-test generators (one agent run per focal method, then
+compile / execute / cover the result and report per-method CSR, EPR, line/branch coverage and
+mutation score). It is kept for reference and reproducibility. It is **not** part of the
+extension, which always runs the full agent. See [`bench/README.md`](bench/README.md) for the
+commands and the output columns; it has its own `bench/Dockerfile` (clang/llvm-cov, gcovr).
+
+Note: its `TASK_TEMPLATE` prescribes the steps of a single-function task and tells the agent to
+stop once the file is written, so it does not exercise the full delegate-to-subagents workflow
+(use the delegation line printed by `main.py` to check how much was delegated).
+
 ## Tests
 
 The test suite runs offline — no LLM, no API key:
