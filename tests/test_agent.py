@@ -108,18 +108,79 @@ def test_unknown_provider_fails_fast(monkeypatch):
         build_chat_model()
 
 
-def test_symbolic_tools_are_available_to_the_orchestrator(project, monkeypatch):
+def _capture_agent_kwargs(monkeypatch):
     captured = {}
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "agent")
+    return captured
 
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return "agent"
 
-    monkeypatch.setattr(agent_module, "create_deep_agent", fake_create)
+def test_orchestrator_keeps_no_domain_tools_by_default(project, monkeypatch):
+    """The orchestrator plans and delegates; analysis, build, coverage and solver
+    tools live on the subagents only."""
+    captured = _capture_agent_kwargs(monkeypatch)
     create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
+
+    assert captured["tools"] == []
+    assert any(isinstance(m, agent_module.OrchestratorToolFilter) for m in captured["middleware"])
+
+
+def test_full_orchestrator_is_the_ablation_baseline(project, monkeypatch):
+    captured = _capture_agent_kwargs(monkeypatch)
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]), restrict_orchestrator=False)
 
     names = {t.name for t in captured["tools"]}
     assert {"solve_branch_inputs", "extract_path_conditions", "solve_path_constraints"} <= names
+    assert not any(isinstance(m, agent_module.OrchestratorToolFilter) for m in captured["middleware"])
+
+
+def test_subagents_still_get_every_tool_when_the_orchestrator_is_restricted(project, monkeypatch):
+    captured = _capture_agent_kwargs(monkeypatch)
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
+
+    subagents = {s["name"]: s for s in captured["subagents"]}
+    assert subagents["test-fixer"]["tools"], "the fixer must keep its build tools"
+    assert subagents["coverage-auditor"]["tools"], "the auditor must keep its coverage tools"
+
+
+class _Request:
+    """Just enough of a ModelRequest for the filter: `tools` and `override`."""
+
+    def __init__(self, tools):
+        self.tools = tools
+
+    def override(self, *, tools):
+        return _Request(tools)
+
+
+class _Tool:
+    def __init__(self, name):
+        self.name = name
+
+
+def test_filter_hides_write_and_shell_tools_from_the_model():
+    names = ["task", "write_todos", "read_file", "ls", "glob", "grep",
+             "write_file", "edit_file", "execute", "run_command", "solve_branch_inputs"]
+    seen = {}
+    agent_module.OrchestratorToolFilter().wrap_model_call(
+        _Request([_Tool(n) for n in names]), lambda request: seen.update(tools=[t.name for t in request.tools])
+    )
+    assert seen["tools"] == ["task", "write_todos", "read_file", "ls", "glob", "grep"]
+
+
+def test_filter_drops_unnamed_provider_tools():
+    seen = {}
+    agent_module.OrchestratorToolFilter().wrap_model_call(
+        _Request([{"type": "web_search"}, {"name": "task"}]),
+        lambda request: seen.update(tools=request.tools),
+    )
+    assert seen["tools"] == [{"name": "task"}]
+
+
+def test_orchestrator_prompt_does_not_tell_it_to_use_analysis_tools_itself():
+    from src import prompts
+
+    assert "list_source_files" not in prompts.ORCHESTRATOR_PROMPT.split("Workflow")[0]
+    assert "cannot write files" in prompts.ORCHESTRATOR_PROMPT
 
 
 def test_path_solver_subagent_is_registered_with_the_solver_tools(project, monkeypatch):

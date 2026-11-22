@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from src import create_cpp_unittest_agent, tracing
+from src.delegation import DelegationCounter
 from src.config import DEFAULT_COVERAGE_TARGET, DEFAULT_RECURSION_LIMIT
 
 
@@ -53,9 +54,17 @@ def main() -> int:
             "override with AGENT_RECURSION_LIMIT)."
         ),
     )
+    parser.add_argument(
+        "--full-orchestrator",
+        action="store_true",
+        help="Ablation: give the orchestrator every tool instead of plan/read/delegate only.",
+    )
     args = parser.parse_args()
 
-    agent = create_cpp_unittest_agent(args.project, coverage_target=args.coverage)
+    agent = create_cpp_unittest_agent(
+        args.project, coverage_target=args.coverage, restrict_orchestrator=not args.full_orchestrator
+    )
+    delegation = DelegationCounter()
 
     task = (
         f"Generate unit tests for this C++ project until line coverage of the "
@@ -83,11 +92,13 @@ def main() -> int:
                     "run_name": "cli-unittest-run",
                 },
             ):
+                delegation.feed(update)
                 _print_update(update)
     finally:
         tracing.flush()
 
     print("=" * 72)
+    print(delegation.summary())
     print("Run finished. See trace above for the final coverage summary.")
     return 0
 

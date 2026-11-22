@@ -4,7 +4,7 @@ from pathlib import Path
 
 from deepagents import create_deep_agent
 from deepagents.backends import LocalShellBackend
-from langchain.agents.middleware import TodoListMiddleware
+from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from src import prompts
@@ -18,15 +18,50 @@ from src.tools import (
 )
 
 
+# What the orchestrator may use itself: plan, look at files, and delegate. It
+# cannot write files, run commands, build or measure; that work belongs to the
+# subagents (which keep every tool, since they have their own middleware).
+ORCHESTRATOR_TOOLS = frozenset({"task", "write_todos", "read_file", "ls", "glob", "grep"})
+
+
+def _tool_name(tool) -> str | None:
+    return tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None)
+
+
+class OrchestratorToolFilter(AgentMiddleware):
+    """Show the orchestrator only `allowed` tools, hiding the rest from the model.
+
+    deepagents injects write_file/edit_file/execute into every agent, and a model
+    holding them tends to do the work itself instead of delegating, however the
+    prompt reads. This is attached to the orchestrator only; subagents are
+    unaffected.
+    """
+
+    def __init__(self, allowed: frozenset[str] = ORCHESTRATOR_TOOLS) -> None:
+        self._allowed = allowed
+
+    def _filtered(self, request):
+        return request.override(tools=[t for t in request.tools if _tool_name(t) in self._allowed])
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._filtered(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._filtered(request))
+
+
 def create_cpp_unittest_agent(
     project_root: str | Path,
     *,
     coverage_target: float = DEFAULT_COVERAGE_TARGET,
     model: BaseChatModel | None = None,
     checkpointer=None,
+    restrict_orchestrator: bool = True,
 ):
     """Create a deep agent that generates unit tests for the C++ project at
-    `project_root`. Returns a compiled LangGraph agent; invoke it with
+    `project_root`. With `restrict_orchestrator` (the default) the orchestrator
+    can only plan, read and delegate; pass False to give it every tool, which is
+    the ablation baseline. Returns a compiled LangGraph agent; invoke it with
     {"messages": [{"role": "user", "content": <task>}]}.
 
     The model defaults to the provider configured in .env
@@ -99,7 +134,12 @@ def create_cpp_unittest_agent(
             "tools": analysis_tools + build_tools + coverage_tools + symbolic_tools,
         },
     ]
-    top_level_tools = analysis_tools + build_tools + coverage_tools + symbolic_tools
+    # Every domain tool lives on a subagent; the orchestrator keeps none of its
+    # own unless it is deliberately left unrestricted.
+    top_level_tools = [] if restrict_orchestrator else analysis_tools + build_tools + coverage_tools + symbolic_tools
+    middleware = [TodoListMiddleware()]
+    if restrict_orchestrator:
+        middleware.append(OrchestratorToolFilter())
 
     return create_deep_agent(
         model=model,
@@ -111,6 +151,6 @@ def create_cpp_unittest_agent(
         # deepagents >= 0.7 no longer bundles the todo list; the orchestrator
         # prompt plans the ANALYZE -> SOLVE -> GENERATE -> FIX -> MEASURE loop
         # with it, so restore write_todos explicitly.
-        middleware=[TodoListMiddleware()],
+        middleware=middleware,
         checkpointer=checkpointer,
     )
