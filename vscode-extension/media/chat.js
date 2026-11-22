@@ -232,7 +232,11 @@
 
   function renderText(block, streaming) {
     if (!block) return;
-    block.el.innerHTML = marked.parse(block.src);
+    // Models sometimes emit Vietnamese as base letter + combining mark (NFD), which
+    // the webview's serif font draws with the accent detached. Normalising the whole
+    // accumulated text (never a single token: the mark can arrive in a later chunk)
+    // to precomposed NFC fixes it.
+    block.el.innerHTML = marked.parse(block.src.normalize("NFC"));
     if (streaming) {
       const caret = document.createElement("span");
       caret.className = "caret";

@@ -15,7 +15,7 @@
   --code-bg: #1f1b16;
   --code-fg: #e8e0d2;
   --shadow: 0 1px 3px rgba(40, 30, 20, 0.06), 0 4px 16px rgba(40, 30, 20, 0.05);
-  --serif: "Tiempos Text", "Source Serif 4", "Source Serif Pro", Georgia, "Times New Roman", serif;
+  --serif: "Tiempos Text", "Source Serif 4", "Source Serif Pro", Cambria, "Times New Roman", "Segoe UI", serif;
   --sans: "Styrene A", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: "JetBrains Mono", var(--vscode-editor-font-family), ui-monospace, monospace;
 }
