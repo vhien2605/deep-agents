@@ -22,6 +22,7 @@ from src.tools import (
 # cannot write files, run commands, build or measure; that work belongs to the
 # subagents (which keep every tool, since they have their own middleware).
 ORCHESTRATOR_TOOLS = frozenset({"task", "write_todos", "read_file", "ls", "glob", "grep"})
+READ_ONLY_TOOLS = frozenset({"read_file", "ls", "glob", "grep"})
 
 
 def _tool_name(tool) -> str | None:
@@ -48,6 +49,26 @@ class OrchestratorToolFilter(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._filtered(request))
+
+
+def _read_only_general_purpose() -> dict:
+    """Replacement for deepagents' auto-added `general-purpose` subagent.
+
+    The default one has every tool, including write_file and execute, so a
+    restricted orchestrator could hand it the whole job and bypass the
+    specialised subagents. A subagent with the same name overrides it.
+    """
+    return {
+        "name": "general-purpose",
+        "description": (
+            "Read-only lookup helper: reads and searches files to answer a question about "
+            "the code. It cannot write files, run commands, build or measure; use the "
+            "specialised subagents for that."
+        ),
+        "system_prompt": "You answer questions about the code by reading and searching files. You cannot write or run anything.",
+        "tools": [],
+        "middleware": [OrchestratorToolFilter(READ_ONLY_TOOLS)],
+    }
 
 
 def create_cpp_unittest_agent(
@@ -140,6 +161,7 @@ def create_cpp_unittest_agent(
     middleware = [TodoListMiddleware()]
     if restrict_orchestrator:
         middleware.append(OrchestratorToolFilter())
+        subagents.append(_read_only_general_purpose())
 
     return create_deep_agent(
         model=model,

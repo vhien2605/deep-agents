@@ -157,6 +157,53 @@ class _Tool:
         self.name = name
 
 
+def test_default_general_purpose_subagent_is_overridden_by_a_read_only_one(project, monkeypatch):
+    """deepagents adds a general-purpose subagent with every tool unless one with
+    that name is supplied; left alone it is a way around the restriction."""
+    captured = _capture_agent_kwargs(monkeypatch)
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
+
+    gp = [s for s in captured["subagents"] if s["name"] == "general-purpose"]
+    assert len(gp) == 1
+    assert gp[0]["tools"] == []
+    assert any(
+        isinstance(m, agent_module.OrchestratorToolFilter) and m._allowed == agent_module.READ_ONLY_TOOLS
+        for m in gp[0]["middleware"]
+    )
+
+
+def test_unrestricted_run_keeps_deepagents_default_general_purpose(project, monkeypatch):
+    captured = _capture_agent_kwargs(monkeypatch)
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]), restrict_orchestrator=False)
+    assert "general-purpose" not in {s["name"] for s in captured["subagents"]}
+
+
+def test_general_purpose_subagent_really_sees_only_read_tools_in_the_real_graph(project):
+    """End to end on the compiled agent: record what the model is offered at each
+    call while the orchestrator delegates to general-purpose."""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+
+    offered = []
+
+    class Recorder(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            offered.append(sorted(getattr(t, "name", None) or t["function"]["name"] for t in tools))
+            return self
+
+    delegate = AIMessage(
+        content="",
+        tool_calls=[{"name": "task", "id": "c1", "args": {"description": "look", "subagent_type": "general-purpose"}}],
+    )
+    model = Recorder(responses=[delegate, AIMessage(content="looked"), AIMessage(content="done")])
+    create_cpp_unittest_agent(project, model=model).invoke({"messages": [("user", "go")]})
+
+    assert len(offered) >= 2
+    orchestrator, general_purpose = offered[0], offered[1]
+    assert orchestrator == ["glob", "grep", "ls", "read_file", "task", "write_todos"]
+    assert general_purpose == ["glob", "grep", "ls", "read_file"]
+
+
 def test_filter_hides_write_and_shell_tools_from_the_model():
     names = ["task", "write_todos", "read_file", "ls", "glob", "grep",
              "write_file", "edit_file", "execute", "run_command", "solve_branch_inputs"]
