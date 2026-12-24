@@ -68,8 +68,7 @@ def main() -> int:
 
     task = (
         f"Generate unit tests for this C++ project until line coverage of the "
-        f"production sources reaches at least {args.coverage}%. Follow your "
-        f"workflow: analyze, generate, build & fix, measure, iterate."
+        f"production sources reaches at least {args.coverage}%."
     )
     if args.task:
         task += f"\n\nAdditional instructions: {args.task}"

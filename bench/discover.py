@@ -203,10 +203,58 @@ def _has_body(node: Node) -> bool:
     return node.child_by_field_name("body") is not None
 
 
+_DIRECTIVE_RE = re.compile(rb"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b")
+
+
+def _keep_first_branches(data: bytes) -> bytes:
+    """Blank every conditional directive and all but the first branch of each.
+
+    tree-sitter does not preprocess. A conditional that picks between several
+    bodies for the same statement (`#if A / if (x) { / #elif B / if (y) { /
+    #else ... #endif`) leaves it with unbalanced braces and an ERROR node that
+    swallows the functions after it. Keeping one branch gives it balanced code,
+    and blanking rather than deleting keeps every line number unchanged.
+    """
+    out: list[bytes] = []
+    # One entry per open conditional: True while its current branch is kept.
+    stack: list[bool] = []
+    for line in data.split(b"\n"):
+        match = _DIRECTIVE_RE.match(line)
+        if match:
+            word = match.group(1)
+            if word in (b"if", b"ifdef", b"ifndef"):
+                stack.append(True)
+            elif word in (b"elif", b"else") and stack:
+                stack[-1] = False
+            elif word == b"endif" and stack:
+                stack.pop()
+            out.append(b"")
+        elif all(stack):
+            out.append(line)
+        else:
+            out.append(b"")
+    return b"\n".join(out)
+
+
+def _parse_cpp(data: bytes):
+    """Parse C++, retrying with one branch per conditional when that helps."""
+    tree = _parse(data, "cpp")
+    if not tree.root_node.has_error:
+        return tree
+    retry = _parse(_keep_first_branches(data), "cpp")
+    # Unrelated macros can leave errors in both, so compare rather than demand
+    # a clean parse.
+    return retry if _error_count(retry) < _error_count(tree) else tree
+
+
+def _error_count(tree) -> int:
+    return sum(1 for n in _walk(tree.root_node) if n.type == "ERROR" or n.is_missing)
+
+
 def focal_methods(project_root: Path, source: Path, *, min_lines: int = 1) -> list[FocalMethod]:
     """Every function *defined* in `source`, with its complexity."""
     lang = "cpp"
-    tree = _parse(source.read_bytes(), lang)
+    tree = _parse_cpp(source.read_bytes())
     relative = source.resolve().relative_to(project_root.resolve()).as_posix()
 
     methods = []
@@ -411,3 +459,34 @@ def is_public_class_method(name: str, index: set[str]) -> bool:
     class_name, method = name.rsplit("::", 1)
     class_name = class_name.split("::")[-1]  # drop namespace qualifiers
     return f"{class_name}::{method}" in index
+
+
+def citywalk_declaration(lines: list[str], start_line: int, end_line: int, name: str) -> str:
+    """The text CITYWALK stores as a method's `decl` (pre_parser.get_method_list).
+
+    libclang reports a function's location at its *name*, so the declaration
+    starts on the line holding the name, not on the line holding a leading
+    `static`. It runs to the first line with `{` (cut there if it is the first
+    line) or `;`, and a template's preceding `template <...>` line is prepended.
+    This is a text rule, not C++ semantics, and it is reproduced as such.
+    """
+    spelling = name.rsplit("::", 1)[-1]
+    last = min(end_line, len(lines))
+    first = next((i for i in range(start_line - 1, last) if spelling in lines[i]), start_line - 1)
+    decl = ""
+    if first > 0 and lines[first - 1].lstrip().startswith("template"):
+        decl += lines[first - 1]
+    if "{" in lines[first]:
+        return decl + lines[first].split("{")[0]
+    for i in range(first, len(lines)):
+        decl += lines[i]
+        if "{" in lines[i] or ";" in lines[i]:
+            break
+    return decl
+
+
+def is_citywalk_static(lines: list[str], method: "FocalMethod") -> bool:
+    """CITYWALK's run.py skips a method when `"static" in method['decl']`."""
+    return "static" in citywalk_declaration(
+        lines, method.start_line, method.end_line, method.name
+    )

@@ -200,7 +200,7 @@ def test_run_test_binary_existing(build_tools):
     run_fn = tools[2]
     # Use the Python executable as a "binary".
     # Call .func directly: LangChain renames the `args` param to `v__args`.
-    result = run_fn.func(binary_path=sys.executable, args="-c \"print('binary_ok')\"")
+    result = run_fn.func(binary_path=sys.executable, extra_args="-c \"print('binary_ok')\"")
     assert "exit_code: 0" in result
     assert "binary_ok" in result
 
@@ -212,7 +212,7 @@ def test_run_test_binary_relative_path(build_tools, tmp_path):
     script = root / "mytest.sh"
     script.write_text("#!/bin/bash\necho test_output\n")
     script.chmod(0o755)
-    result = run_fn.func(binary_path="mytest.sh", args="")
+    result = run_fn.func(binary_path="mytest.sh", extra_args="")
     assert "exit_code: 0" in result
     assert "test_output" in result
 
@@ -223,14 +223,14 @@ def test_run_test_binary_with_args(build_tools, tmp_path):
     script = root / "mytest.sh"
     script.write_text("#!/bin/bash\necho \"args: $1 $2\"\n")
     script.chmod(0o755)
-    result = run_fn.func(binary_path="mytest.sh", args="foo bar")
+    result = run_fn.func(binary_path="mytest.sh", extra_args="foo bar")
     assert "args: foo bar" in result
 
 
 def test_run_test_binary_not_found(build_tools):
     tools, root = build_tools
     run_fn = tools[2]
-    result = run_fn.func(binary_path="nonexistent_binary", args="")
+    result = run_fn.func(binary_path="nonexistent_binary", extra_args="")
     assert "ERROR" in result
     assert "binary not found" in result
 
@@ -238,7 +238,7 @@ def test_run_test_binary_not_found(build_tools):
 def test_run_test_binary_absolute_path(build_tools):
     tools, root = build_tools
     run_fn = tools[2]
-    result = run_fn.func(binary_path=sys.executable, args="-c \"print('abs_ok')\"")
+    result = run_fn.func(binary_path=sys.executable, extra_args="-c \"print('abs_ok')\"")
     assert "abs_ok" in result
 
 

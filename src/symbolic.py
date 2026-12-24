@@ -18,7 +18,11 @@ function's inputs.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -746,9 +750,22 @@ def analyze_file_function(path: Path, function_name: str) -> dict[str, Any]:
 _SOLVER_PATH = SKILLS_DIR / "symbolic-execution" / "solve_constraints.py"
 _solver_module = None
 
+# Z3's default context is not thread-safe. LangGraph runs the tool calls of one
+# model turn on separate threads, and a path-solver turn routinely emits a dozen
+# solve_path_constraints calls at once; unserialised, they corrupt Z3's AST
+# reference counts ("ASSERTION VIOLATION ... ast.cpp") and SIGSEGV the whole
+# process. Every Z3 call goes through solve(), so one lock there is enough.
+_Z3_LOCK = threading.RLock()
+
 
 def load_solver():
     """Import the skill's solver script so tool and skill share one implementation."""
+    global _solver_module
+    with _Z3_LOCK:
+        return _load_solver_locked()
+
+
+def _load_solver_locked():
     global _solver_module
     if _solver_module is None:
         if not _SOLVER_PATH.is_file():
@@ -762,11 +779,38 @@ def load_solver():
     return _solver_module
 
 
+# Each solve runs in its own interpreter. A lock around Z3 is not enough: z3py
+# frees its AST objects from `__del__`, which the garbage collector may run on
+# any thread, outside the lock, and a real run (leveldb, `solve_path_constraints`
+# fired from several threads) still SIGSEGVed the whole benchmark process. In a
+# child process Z3 shares nothing with the agent, and a crash there comes back
+# as an ordinary error result instead of ending the run.
+_SOLVE_SLOTS = threading.BoundedSemaphore(2)
+_SOLVE_GRACE_S = 30.0
+
+
 def solve(spec: dict[str, Any]) -> dict[str, Any]:
-    """Solve one spec dict, returning the solver's result dict."""
-    solver = load_solver()
-    result, _exit_code = solver.solve_spec(spec)
-    return result
+    """Solve one spec dict in a child process, returning the solver's result dict."""
+    timeout_s = float(spec.get("timeout_ms", 10000)) / 1000.0 + _SOLVE_GRACE_S
+    with _SOLVE_SLOTS:
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(_SOLVER_PATH), "-"],
+                input=json.dumps(spec),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "error": f"solver exceeded {timeout_s:.0f}s and was stopped"}
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return {
+            "status": "error",
+            "error": f"solver process exited with code {proc.returncode} and no result: {detail}",
+        }
 
 
 # Z3 is free to answer with any satisfying assignment, and for BitVecs that is

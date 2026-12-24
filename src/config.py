@@ -75,6 +75,21 @@ LLM_TEMPERATURE: float | None = (
 # than retried: a retry costs another full prompt.
 LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 600.0)
 
+# How many times the client re-sends a request that failed with a gateway error
+# (HTTP 5xx such as 524). The OpenAI client's own default is 2, kept here so
+# measured runs stay comparable; raise it with LLM_MAX_RETRIES when the endpoint
+# times out on large contexts and a single drop would otherwise end the run.
+LLM_MAX_RETRIES = int(_float_env("LLM_MAX_RETRIES", 2))
+
+# Set LLM_STREAMING=1 when a proxy in front of the endpoint cuts requests that
+# stay silent too long (Cloudflare: HTTP 524 after ~100 s). The agent still gets
+# whole responses only; see src/streaming_model.py.
+LLM_STREAMING = os.environ.get("LLM_STREAMING", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+# TLS certificate verification for the LLM endpoint. Set LLM_VERIFY_SSL=0 for a
+# gateway served over a self-signed certificate (e.g. a bare https://IP:port).
+LLM_VERIFY_SSL = os.environ.get("LLM_VERIFY_SSL", "1").strip().lower() not in ("0", "false", "no", "off")
+
 
 # LangGraph counts every node execution as one super-step, and one agent turn
 # costs three of them (model -> TodoListMiddleware.after_model -> tools), so a
@@ -82,7 +97,11 @@ LLM_TIMEOUT_SECONDS = _float_env("LLM_TIMEOUT_SECONDS", 600.0)
 # ~66 tool calls, which the analyze -> solve -> generate -> fix -> measure loop
 # exhausts on any non-trivial project. Every subagent inherits this same limit
 # for its own run, and a subagent that exhausts it aborts the whole session.
-DEFAULT_RECURSION_LIMIT = _int_env("AGENT_RECURSION_LIMIT", 600)
+#
+# 600 (~200 tool calls) was the original default, but in a trial run about 14% of
+# the methods (20 of 146 on three projects) hit it before finishing; with 1200
+# (~400 tool calls) about 4.5% still do (58 of 1288 in the ten-project sweep).
+DEFAULT_RECURSION_LIMIT = _int_env("AGENT_RECURSION_LIMIT", 1200)
 
 # Subprocess limits for build/test/coverage commands.
 COMMAND_TIMEOUT_SECONDS = 300

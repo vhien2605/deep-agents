@@ -35,11 +35,11 @@ main.py (CLI)
         └── coverage-auditor — measure lcov, list uncovered functions/lines
 ```
 
-The orchestrator plans with a todo list (LangChain's `TodoListMiddleware`, registered explicitly in `src/agent.py` — as of deepagents 0.7 it is no longer included by default), delegates to each subagent, and repeats steps 3–6 targeting the code that is still uncovered.
+The orchestrator plans with a todo list (LangChain's `TodoListMiddleware`, registered explicitly in `src/agent.py` — as of deepagents 0.7 it is no longer included by default), and decides after every report which subagent to call next. There is no fixed sequence of stages; the prompt states when each subagent is worth calling and what must be true at the end.
 
 ### Symbolic execution in the loop
 
-For every function with `branch_count > 0`, the SOLVE step runs **before** test generation:
+For branches whose inputs are hard to find by reading, the orchestrator can call path-solver:
 `solve_branch_inputs` parses the AST, builds each branch's path condition, translates it
 to Z3 syntax, and solves it. Results come in three shapes — `sat` (concrete inputs that
 enter the branch), `unsat` (the branch is **unreachable** → dead code, no test written),
@@ -109,7 +109,7 @@ How it works: the extension spawns `uv run python -m src.chat_server` (JSON line
 
 LangGraph counts every node execution as one super-step, and one agent turn costs three of them (`model` → `TodoListMiddleware.after_model` → `tools`), so a limit of N allows only about **N/3 tool calls**. LangGraph's own default of 200 is ~66 tool calls, which the analyze → solve → generate → fix → measure loop exhausts on any non-trivial project, and the run dies with `GraphRecursionError`.
 
-The default here is therefore **600** (`config.DEFAULT_RECURSION_LIMIT`), overridable per run with `--recursion-limit`, globally with `AGENT_RECURSION_LIMIT` in `.env`. Every subagent inherits the same budget for its own run — and because a `GraphRecursionError` raised inside a subagent propagates out of the `task` tool, one runaway subagent ends the whole session.
+The default here is therefore **1200** (`config.DEFAULT_RECURSION_LIMIT`, about 400 tool calls; 600 let about 14% of the methods in a trial run reach the limit), overridable per run with `--recursion-limit`, globally with `AGENT_RECURSION_LIMIT` in `.env`. Every subagent inherits the same budget for its own run — and because a `GraphRecursionError` raised inside a subagent propagates out of the `task` tool, one runaway subagent ends the whole session.
 
 Raising the budget is not a substitute for terminating: the orchestrator, test-fixer, and coverage-auditor prompts carry explicit stop conditions (missing toolchain, unmeasurable coverage, two iterations with no coverage gain, iteration caps), and a missing `make`/`g++`/`lcov`/`mvn` is reported as `TOOLCHAIN MISSING` — a terminal error the agent is told never to retry.
 
@@ -148,9 +148,7 @@ mutation score). It is kept for reference and reproducibility. It is **not** par
 extension, which always runs the full agent. See [`bench/README.md`](bench/README.md) for the
 commands and the output columns; it has its own `bench/Dockerfile` (clang/llvm-cov, gcovr).
 
-Note: its `TASK_TEMPLATE` prescribes the steps of a single-function task and tells the agent to
-stop once the file is written, so it does not exercise the full delegate-to-subagents workflow
-(use the delegation line printed by `main.py` to check how much was delegated).
+The experiments of the thesis are listed in [`bench/README-kltn.md`](bench/README-kltn.md).
 
 ## Tests
 

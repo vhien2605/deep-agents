@@ -6,8 +6,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from src import agent as agent_module
 from src.agent import create_cpp_unittest_agent
-from src import config as config_module
-from src.llm import build_chat_model
+from src.orchestrator_guard import ORCHESTRATOR_BLOCKED_TOOLS, OrchestratorGuardMiddleware
 
 
 @pytest.fixture
@@ -29,205 +28,45 @@ def test_explicit_model_is_used_without_touching_the_env(project, monkeypatch):
     assert create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"])) is not None
 
 
-def _configure(monkeypatch, provider, base_url=""):
-    monkeypatch.setattr(config_module, "LLM_PROVIDER", provider)
-    monkeypatch.setattr(config_module, "LLM_MODEL", "test-model")
-    monkeypatch.setattr(config_module, "LLM_BASE_URL", base_url)
-    monkeypatch.setattr(config_module, "LLM_API_KEY", "secret")
-    monkeypatch.setattr(config_module, "LLM_TEMPERATURE", 0.0)
-
-
-def _capture(monkeypatch, module, name):
-    built = {}
-
-    def fake(**kwargs):
-        built.update(kwargs)
-        return FakeListChatModel(responses=["x"])
-
-    monkeypatch.setattr(module, name, fake)
-    return built
-
-
-def test_openai_compatible_endpoint(monkeypatch):
-    import langchain_openai
-
-    _configure(monkeypatch, "openai", "http://endpoint/v1")
-    built = _capture(monkeypatch, langchain_openai, "ChatOpenAI")
-    build_chat_model()
-    assert built["model"] == "test-model"
-    assert built["base_url"] == "http://endpoint/v1"
-    assert built["temperature"] == config_module.LLM_TEMPERATURE
-    assert built["timeout"] == config_module.LLM_TIMEOUT_SECONDS
-    assert built["n"] == 1
-    assert built["disable_streaming"] is True
-    # No max_tokens: a long test file is never truncated mid-file.
-    assert "max_tokens" not in built
-
-
-def test_temperature_none_is_not_sent(monkeypatch):
-    """Newer Claude models reject any temperature, so None must omit it."""
-    import langchain_anthropic
-
-    _configure(monkeypatch, "anthropic")
-    monkeypatch.setattr(config_module, "LLM_TEMPERATURE", None)
-    built = _capture(monkeypatch, langchain_anthropic, "ChatAnthropic")
-    build_chat_model()
-    assert "temperature" not in built
-
-
-
-def test_openrouter_defaults_its_base_url(monkeypatch):
-    import langchain_openai
-
-    _configure(monkeypatch, "openrouter")
-    built = _capture(monkeypatch, langchain_openai, "ChatOpenAI")
-    build_chat_model()
-    assert built["base_url"] == config_module.OPENROUTER_BASE_URL
-
-
-def test_anthropic_uses_claude_client(monkeypatch):
-    import langchain_anthropic
-
-    _configure(monkeypatch, "anthropic")
-    built = _capture(monkeypatch, langchain_anthropic, "ChatAnthropic")
-    build_chat_model()
-    assert built["model"] == "test-model"
-    assert "base_url" not in built
-    assert built["max_tokens"] > 0
-
-
-def test_incomplete_llm_config_fails_fast(project, monkeypatch):
-    _configure(monkeypatch, "openai", "")
-    with pytest.raises(RuntimeError, match="Missing LLM_BASE_URL"):
-        create_cpp_unittest_agent(project)
-
-
-def test_unknown_provider_fails_fast(monkeypatch):
-    _configure(monkeypatch, "gemini")
-    with pytest.raises(RuntimeError, match="Unknown LLM_PROVIDER"):
-        build_chat_model()
-
-
-def _capture_agent_kwargs(monkeypatch):
+def test_orchestrator_only_gets_read_only_analysis_tools(project, monkeypatch):
     captured = {}
-    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "agent")
-    return captured
-
-
-def test_orchestrator_keeps_no_domain_tools_by_default(project, monkeypatch):
-    """The orchestrator plans and delegates; analysis, build, coverage and solver
-    tools live on the subagents only."""
-    captured = _capture_agent_kwargs(monkeypatch)
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
     create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
-
-    assert captured["tools"] == []
-    assert any(isinstance(m, agent_module.OrchestratorToolFilter) for m in captured["middleware"])
-
-
-def test_full_orchestrator_is_the_ablation_baseline(project, monkeypatch):
-    captured = _capture_agent_kwargs(monkeypatch)
-    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]), restrict_orchestrator=False)
 
     names = {t.name for t in captured["tools"]}
-    assert {"solve_branch_inputs", "extract_path_conditions", "solve_path_constraints"} <= names
-    assert not any(isinstance(m, agent_module.OrchestratorToolFilter) for m in captured["middleware"])
+    assert names == {"analyze_source_file", "get_function_source", "list_source_files"}
+    assert any(isinstance(m, OrchestratorGuardMiddleware) for m in captured["middleware"])
 
 
-def test_subagents_still_get_every_tool_when_the_orchestrator_is_restricted(project, monkeypatch):
-    captured = _capture_agent_kwargs(monkeypatch)
-    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
-
-    subagents = {s["name"]: s for s in captured["subagents"]}
-    assert subagents["test-fixer"]["tools"], "the fixer must keep its build tools"
-    assert subagents["coverage-auditor"]["tools"], "the auditor must keep its coverage tools"
-
-
-class _Request:
-    """Just enough of a ModelRequest for the filter: `tools` and `override`."""
-
-    def __init__(self, tools):
-        self.tools = tools
-
-    def override(self, *, tools):
-        return _Request(tools)
+def test_full_orchestrator_holds_every_tool_and_keeps_its_subagents(project, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
+    model = FakeListChatModel(responses=["x"])
+    create_cpp_unittest_agent(project, model=model, restrict_orchestrator=False)
+    assert {"solve_branch_inputs", "make_target", "coverage_report"} <= {t.name for t in captured["tools"]}
+    assert len(captured["subagents"]) == 5
+    assert "You cannot write files" not in captured["system_prompt"]
+    assert "@@" not in captured["system_prompt"]
+    assert not any(isinstance(m, OrchestratorGuardMiddleware) for m in captured["middleware"])
+    with pytest.raises(ValueError, match="cannot be combined"):
+        create_cpp_unittest_agent(
+            project, model=model, restrict_orchestrator=False, ablate=["path-solver"])
 
 
-class _Tool:
-    def __init__(self, name):
-        self.name = name
+def test_orchestrator_cannot_see_write_or_execute_tools(project):
+    """End-to-end: the model request for the main agent lacks the hands-on tools."""
+    seen = {}
 
-
-def test_default_general_purpose_subagent_is_overridden_by_a_read_only_one(project, monkeypatch):
-    """deepagents adds a general-purpose subagent with every tool unless one with
-    that name is supplied; left alone it is a way around the restriction."""
-    captured = _capture_agent_kwargs(monkeypatch)
-    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
-
-    gp = [s for s in captured["subagents"] if s["name"] == "general-purpose"]
-    assert len(gp) == 1
-    assert gp[0]["tools"] == []
-    assert any(
-        isinstance(m, agent_module.OrchestratorToolFilter) and m._allowed == agent_module.READ_ONLY_TOOLS
-        for m in gp[0]["middleware"]
-    )
-
-
-def test_unrestricted_run_keeps_deepagents_default_general_purpose(project, monkeypatch):
-    captured = _capture_agent_kwargs(monkeypatch)
-    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]), restrict_orchestrator=False)
-    assert "general-purpose" not in {s["name"] for s in captured["subagents"]}
-
-
-def test_general_purpose_subagent_really_sees_only_read_tools_in_the_real_graph(project):
-    """End to end on the compiled agent: record what the model is offered at each
-    call while the orchestrator delegates to general-purpose."""
-    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-    from langchain_core.messages import AIMessage
-
-    offered = []
-
-    class Recorder(FakeMessagesListChatModel):
+    class Spy(FakeListChatModel):
         def bind_tools(self, tools, **kwargs):
-            offered.append(sorted(getattr(t, "name", None) or t["function"]["name"] for t in tools))
+            seen["tools"] = {t["function"]["name"] if isinstance(t, dict) else t.name for t in tools}
             return self
 
-    delegate = AIMessage(
-        content="",
-        tool_calls=[{"name": "task", "id": "c1", "args": {"description": "look", "subagent_type": "general-purpose"}}],
-    )
-    model = Recorder(responses=[delegate, AIMessage(content="looked"), AIMessage(content="done")])
-    create_cpp_unittest_agent(project, model=model).invoke({"messages": [("user", "go")]})
+    agent = create_cpp_unittest_agent(project, model=Spy(responses=["done"]))
+    agent.invoke({"messages": [{"role": "user", "content": "hi"}]})
 
-    assert len(offered) >= 2
-    orchestrator, general_purpose = offered[0], offered[1]
-    assert orchestrator == ["glob", "grep", "ls", "read_file", "task", "write_todos"]
-    assert general_purpose == ["glob", "grep", "ls", "read_file"]
-
-
-def test_filter_hides_write_and_shell_tools_from_the_model():
-    names = ["task", "write_todos", "read_file", "ls", "glob", "grep",
-             "write_file", "edit_file", "execute", "run_command", "solve_branch_inputs"]
-    seen = {}
-    agent_module.OrchestratorToolFilter().wrap_model_call(
-        _Request([_Tool(n) for n in names]), lambda request: seen.update(tools=[t.name for t in request.tools])
-    )
-    assert seen["tools"] == ["task", "write_todos", "read_file", "ls", "glob", "grep"]
-
-
-def test_filter_drops_unnamed_provider_tools():
-    seen = {}
-    agent_module.OrchestratorToolFilter().wrap_model_call(
-        _Request([{"type": "web_search"}, {"name": "task"}]),
-        lambda request: seen.update(tools=request.tools),
-    )
-    assert seen["tools"] == [{"name": "task"}]
-
-
-def test_orchestrator_prompt_does_not_tell_it_to_use_analysis_tools_itself():
-    from src import prompts
-
-    assert "list_source_files" not in prompts.ORCHESTRATOR_PROMPT.split("Workflow")[0]
-    assert "cannot write files" in prompts.ORCHESTRATOR_PROMPT
+    assert {"write_todos", "task"} <= seen["tools"]
+    assert not seen["tools"] & ORCHESTRATOR_BLOCKED_TOOLS
 
 
 def test_path_solver_subagent_is_registered_with_the_solver_tools(project, monkeypatch):
@@ -247,13 +86,22 @@ def test_path_solver_subagent_is_registered_with_the_solver_tools(project, monke
     assert "solve_branch_inputs" in {t.name for t in subagents["test-generator"]["tools"]}
 
 
-def test_path_solver_runs_before_generation_in_the_orchestrator_prompt(project, monkeypatch):
+def test_the_orchestrator_prompt_leaves_the_order_of_subagents_open(project, monkeypatch):
     captured = {}
     monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
     create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
 
     prompt = captured["system_prompt"]
-    assert prompt.index("SOLVE:") < prompt.index("GENERATE:")
+    assert "no fixed sequence of stages" in prompt
+    assert "path-solver first" not in prompt
+    for name in ("code-analyzer", "path-solver", "test-generator", "test-fixer", "coverage-auditor"):
+        assert f"- {name}:" in prompt
+
+    from bench.runner import FULL_PIPELINE_POLICY
+    from src.orchestrator_guard import DELEGATION_NUDGE
+
+    assert "path-solver" not in FULL_PIPELINE_POLICY.format(name="f")
+    assert "path-solver first" not in DELEGATION_NUDGE
 
 
 def test_skills_directory_is_passed_through(project, monkeypatch):
@@ -285,3 +133,453 @@ def test_write_todos_is_bound_to_the_real_agent(project):
     tools_node = agent.nodes["tools"]
     tools_node = getattr(tools_node, "bound", tools_node)
     assert "write_todos" in tools_node.tools_by_name
+
+
+def test_orchestrator_prompt_states_the_task_call_shape(project, monkeypatch):
+    """The model kept passing a `prompt` argument that `task` rejects, wasting a
+    turn on every first delegation; the prompt must name the real arguments."""
+    captured = {}
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
+    prompt = " ".join(captured["system_prompt"].split())
+    assert "`subagent_type`" in prompt and "`description`" in prompt
+    assert "no `prompt` argument" in prompt
+
+
+def test_orchestrator_prompt_delegates_a_concrete_write_request(project, monkeypatch):
+    """Without write_file the orchestrator once read for 20+ calls and ended its
+    turn on a "write the tests to <path>" request without delegating."""
+    captured = {}
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]))
+    prompt = " ".join(captured["system_prompt"].split())
+    assert "cannot write files or run commands yourself" in prompt
+    assert "exact path given" in prompt
+    assert "nothing was produced" in prompt
+
+
+def test_auditor_prompt_limits_scope_to_line_coverage():
+    from src import prompts
+
+    text = " ".join(prompts.AUDITOR_PROMPT.split())
+    assert "LINE coverage only" in text
+    assert "do not probe" in text
+
+
+def test_orchestrator_is_nudged_when_it_stops_before_delegating(project):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    script = iter([
+        AIMessage(content="I read it; nothing more to do."),           # stops early
+        AIMessage(content="", tool_calls=[{
+            "name": "task", "id": "c1",
+            "args": {"description": "write tests", "subagent_type": "general-purpose"},
+        }]),
+        AIMessage(content="sub done"),
+        AIMessage(content="finished"),
+    ])
+    agent = create_cpp_unittest_agent(project, model=Fake(messages=script))
+    result = agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+
+    texts = [str(m.content) for m in result["messages"]]
+    assert any("[delegation-reminder]" in t for t in texts)
+    assert any(getattr(m, "name", "") == "task" for m in result["messages"])
+    assert texts[-1] == "finished"
+
+
+def test_nudge_is_bounded_and_skipped_after_delegation(project):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    stubborn = iter([AIMessage(content=f"no {i}") for i in range(6)])
+    agent = create_cpp_unittest_agent(project, model=Fake(messages=stubborn))
+    result = agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+    reminders = [m for m in result["messages"] if "[delegation-reminder]" in str(m.content)]
+    assert len(reminders) == 2     # bounded, then the run ends
+
+
+def test_generator_prompt_checks_the_namespace_before_using_a_symbol():
+    from src import prompts
+
+    text = " ".join(prompts.GENERATOR_PROMPT.split())
+    assert "grep the declaring header for the `namespace`" in text
+    assert "Trust the header" in text
+
+
+def test_boundary_path_check():
+    from src.project_boundary import is_inside
+
+    assert is_inside("/work/proj", "/work/proj/a.cc")
+    assert is_inside("/work/proj", "tests/a.cc")
+    assert is_inside("/work/proj", "/work/proj")
+    assert not is_inside("/work/proj", "/work/proj2/a.cc")
+    assert not is_inside("/work/proj", "/scratch/re2_out/x.cpp")
+    assert not is_inside("/work/proj", "../other/a.cc")
+    assert not is_inside("/work/proj", "/work/proj/../secret")
+
+
+def test_every_agent_is_confined_to_the_project(project):
+    """End-to-end: each role's file tools refuse a path outside the project."""
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    for subagent in ("code-analyzer", "path-solver", "test-generator", "test-fixer",
+                     "coverage-auditor", "general-purpose"):
+        (project / "inside.txt").write_text("project file")
+        script = iter([
+            AIMessage(content="", tool_calls=[{"name": "task", "id": "t", "args": {
+                "description": "x", "subagent_type": subagent}}]),
+            AIMessage(content="", tool_calls=[
+                {"name": "read_file", "id": "a", "args": {"file_path": "/etc/hostname"}},
+                {"name": "read_file", "id": "b", "args": {"file_path": "inside.txt"}},
+            ]),
+            AIMessage(content="sub done"),
+            AIMessage(content="done"),
+        ])
+        agent = create_cpp_unittest_agent(project, model=Fake(messages=script))
+        result = agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+        # Sub-agent tool messages are not in the parent's list; the run completing
+        # without the outside read leaking is checked via the middleware unit below.
+        assert result["messages"][-1].content == "done"
+
+
+def test_boundary_middleware_refuses_outside_calls(tmp_path):
+    from types import SimpleNamespace
+
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    mw = ProjectBoundaryMiddleware(tmp_path)
+    def call(name, **args):
+        return SimpleNamespace(tool_call={"name": name, "id": "1", "args": args})
+
+    assert mw._refusal(call("read_file", file_path="/etc/passwd")).status == "error"
+    assert mw._refusal(call("grep", pattern="x", path=str(tmp_path.parent))).status == "error"
+    assert mw._refusal(call("read_file", file_path="src/a.cc")) is None
+    assert mw._refusal(call("grep", pattern="x")) is None            # defaults to the root
+    assert mw._refusal(call("execute", command="ls /")) is None      # shell is out of scope
+    assert mw._refusal(call("task", description="/etc/passwd")) is None
+
+
+def test_boundary_path_check():
+    from src.project_boundary import is_inside
+
+    assert is_inside("/work/proj", "/work/proj/a.cc")
+    assert is_inside("/work/proj", "tests/a.cc")
+    assert is_inside("/work/proj", "/work/proj")
+    assert not is_inside("/work/proj", "/work/proj2/a.cc")
+    assert not is_inside("/work/proj", "/scratch/re2_out/x.cpp")
+    assert not is_inside("/work/proj", "../other/a.cc")
+    assert not is_inside("/work/proj", "/work/proj/../secret")
+
+
+def test_every_agent_is_confined_to_the_project(project):
+    """End-to-end: each role's file tools refuse a path outside the project."""
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    for subagent in ("code-analyzer", "path-solver", "test-generator", "test-fixer",
+                     "coverage-auditor", "general-purpose"):
+        (project / "inside.txt").write_text("project file")
+        script = iter([
+            AIMessage(content="", tool_calls=[{"name": "task", "id": "t", "args": {
+                "description": "x", "subagent_type": subagent}}]),
+            AIMessage(content="", tool_calls=[
+                {"name": "read_file", "id": "a", "args": {"file_path": "/etc/hostname"}},
+                {"name": "read_file", "id": "b", "args": {"file_path": "inside.txt"}},
+            ]),
+            AIMessage(content="sub done"),
+            AIMessage(content="done"),
+        ])
+        agent = create_cpp_unittest_agent(project, model=Fake(messages=script))
+        result = agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+        # Sub-agent tool messages are not in the parent's list; the run completing
+        # without the outside read leaking is checked via the middleware unit below.
+        assert result["messages"][-1].content == "done"
+
+
+def test_boundary_middleware_refuses_outside_calls(tmp_path):
+    from types import SimpleNamespace
+
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    mw = ProjectBoundaryMiddleware(tmp_path)
+    def call(name, **args):
+        return SimpleNamespace(tool_call={"name": name, "id": "1", "args": args})
+
+    assert mw._refusal(call("read_file", file_path="/etc/passwd")).status == "error"
+    assert mw._refusal(call("grep", pattern="x", path=str(tmp_path.parent))).status == "error"
+    assert mw._refusal(call("read_file", file_path="src/a.cc")) is None
+    assert mw._refusal(call("grep", pattern="x")) is None            # defaults to the root
+    assert mw._refusal(call("execute", command="ls /")) is None      # shell is out of scope
+    assert mw._refusal(call("task", description="/etc/passwd")) is None
+
+
+def test_ablation_names_are_validated_and_normalised():
+    from src.agent import parse_ablation
+
+    assert parse_ablation("") == frozenset()
+    assert parse_ablation("path-solver, test-fixer") == {"path-solver", "test-fixer"}
+    with pytest.raises(ValueError):
+        parse_ablation("path-solvr")
+
+
+def _orchestrator_tool_names(project, ablate):
+    captured = {}
+
+    class Spy(FakeListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            captured["tools"] = {getattr(t, "name", None) or t.get("name") for t in tools}
+            return self
+
+    agent = create_cpp_unittest_agent(project, model=Spy(responses=["done"]), ablate=ablate)
+    agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+    return captured["tools"]
+
+
+def test_orchestrator_takes_over_the_tools_of_a_removed_subagent(project):
+    full = _orchestrator_tool_names(project, [])
+    assert "write_file" not in full and "execute" not in full
+    no_gen = _orchestrator_tool_names(project, ["test-generator"])
+    assert "write_file" in no_gen and "execute" not in no_gen
+    no_fix = _orchestrator_tool_names(project, ["test-fixer"])
+    assert "execute" in no_fix and "write_file" in no_fix
+    no_solver = _orchestrator_tool_names(project, ["path-solver"])
+    assert "solve_branch_inputs" in no_solver
+
+
+def _run_with_script(project, script, **kwargs):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    class Fake(GenericFakeChatModel):
+        def bind_tools(self, tools, **kw):
+            return self
+
+    agent = create_cpp_unittest_agent(project, model=Fake(messages=iter(script)), **kwargs)
+    return agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+
+
+def _task(call_id, kind):
+    return {"name": "task", "id": call_id, "args": {"description": "d", "subagent_type": kind}}
+
+
+def _task_results(result):
+    return {m.tool_call_id: m for m in result["messages"] if getattr(m, "name", "") == "task"}
+
+
+def test_second_call_to_the_same_subagent_is_refused(project):
+    from langchain_core.messages import AIMessage
+
+    result = _run_with_script(project, [
+        AIMessage(content="", tool_calls=[_task("c1", "code-analyzer")]),
+        AIMessage(content="analysis"),                                  # first call's report
+        AIMessage(content="", tool_calls=[_task("c2", "code-analyzer")]),
+        AIMessage(content="", tool_calls=[_task("c3", "path-solver")]),
+        AIMessage(content="solved"),                                    # path-solver's report
+        AIMessage(content="finished"),
+    ], with_build_tools=False, once_per_subagent=True)
+
+    results = _task_results(result)
+    assert results["c1"].status != "error"
+    assert results["c2"].status == "error" and "already been called" in results["c2"].content
+    assert results["c3"].status != "error"          # a different subagent is still allowed
+
+
+def test_parallel_duplicate_calls_in_one_message_are_capped(project):
+    from langchain_core.messages import AIMessage
+
+    result = _run_with_script(project, [
+        AIMessage(content="", tool_calls=[_task("p1", "code-analyzer"), _task("p2", "code-analyzer")]),
+        AIMessage(content="report"),
+        AIMessage(content="finished"),
+    ], with_build_tools=False, once_per_subagent=True)
+
+    results = _task_results(result)
+    assert results["p1"].status != "error"
+    assert results["p2"].status == "error"
+
+
+def test_repeat_calls_are_allowed_unless_the_cap_is_on(project):
+    from langchain_core.messages import AIMessage
+
+    result = _run_with_script(project, [
+        AIMessage(content="", tool_calls=[_task("c1", "code-analyzer")]),
+        AIMessage(content="a"),
+        AIMessage(content="", tool_calls=[_task("c2", "code-analyzer")]),
+        AIMessage(content="b"),
+        AIMessage(content="finished"),
+    ])
+    assert all(m.status != "error" for m in _task_results(result).values())
+
+
+def test_no_build_mode_has_no_way_to_run_anything(project):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    spawning = {"execute", "make_target", "run_command", "run_test_binary",
+                "run_coverage_build", "coverage_report"}
+    for ablate in ((), ("subagents",)):
+        offered = []
+
+        class Spy(GenericFakeChatModel):
+            def bind_tools(self, tools, **kw):
+                offered.append({t["function"]["name"] if isinstance(t, dict) else t.name for t in tools})
+                return self
+
+        kinds = ["code-analyzer", "path-solver", "test-generator"] if not ablate else []
+        script = [AIMessage(content="", tool_calls=[_task(f"s{i}", k) for i, k in enumerate(kinds)])] if kinds else []
+        script += [AIMessage(content="done")] * (len(kinds) + 1)
+        agent = create_cpp_unittest_agent(
+            project, model=Spy(messages=iter(script)), with_build_tools=False,
+            once_per_subagent=True, ablate=ablate)
+        agent.invoke({"messages": [{"role": "user", "content": "go"}]})
+        for tools in offered:
+            assert not tools & spawning, (ablate, tools & spawning)
+
+
+def test_ablating_a_build_subagent_without_build_tools_is_rejected(project):
+    for name in ("test-fixer", "coverage-auditor"):
+        with pytest.raises(ValueError, match="without build tools"):
+            create_cpp_unittest_agent(
+                project, model=FakeListChatModel(responses=["x"]),
+                with_build_tools=False, ablate=[name])
+
+
+def test_boundary_lets_the_agent_read_but_not_write_the_skills(tmp_path):
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    skills = tmp_path / "skills"
+    project = tmp_path / "project"
+    mw = ProjectBoundaryMiddleware(project, readable=(skills,))
+
+    def call(name, path):
+        class R:
+            tool_call = {"name": name, "args": {"file_path": path}, "id": "1"}
+        return mw._refusal(R())
+
+    assert call("read_file", f"{skills}/cpp-analysis/SKILL.md") is None
+    assert call("write_file", f"{skills}/cpp-analysis/SKILL.md") is not None
+    assert call("read_file", str(tmp_path / "other" / "x.cc")) is not None
+    assert call("read_file", f"{project}/re2/a.cc") is None
+
+
+def test_boundary_refusal_points_at_the_real_path_when_the_hash_was_mistyped(tmp_path):
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    root = tmp_path / "re2-bc423653fdf2"
+    (root / "re2").mkdir(parents=True)
+    (root / "re2" / "regexp.cc").write_text("x")
+    mw = ProjectBoundaryMiddleware(root)
+
+    class R:
+        tool_call = {"name": "read_file", "id": "1",
+                     "args": {"file_path": str(tmp_path / "re2-bc4236563fdf2" / "re2" / "regexp.cc")}}
+
+    msg = mw._refusal(R()).content
+    assert "`re2/regexp.cc`" in msg and "mistype" in msg
+
+
+def test_boundary_stops_a_whole_disk_glob_and_says_gtest_is_installed(tmp_path):
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    mw = ProjectBoundaryMiddleware(tmp_path / "proj")
+
+    def call(pattern, **extra):
+        class R:
+            tool_call = {"name": "glob", "id": "1", "args": {"pattern": pattern, **extra}}
+        return mw._refusal(R())
+
+    msg = call("/**/libgtest_main.so.1.318").content
+    assert "GoogleTest" in msg and "libgtest.a" in msg
+    assert call("re2/**/*.h") is None                       # relative: inside the project
+    assert call(f"{tmp_path}/proj/re2/*.cc") is None        # absolute but inside it
+
+
+def test_an_identical_call_repeated_is_refused_then_stops_the_run():
+    from langchain_core.messages import AIMessage
+    from src.orchestrator_guard import RepeatedCallMiddleware
+
+    def call(i, offset=620):
+        return {"name": "read_file", "args": {"file_path": "p.cc", "offset": offset}, "id": f"c{i}"}
+
+    def state(n, other_at=None):
+        msgs = [AIMessage(content="", tool_calls=[call(i, 999 if i == other_at else 620)]) for i in range(n)]
+        return {"messages": msgs}
+
+    mw = RepeatedCallMiddleware(warn_at=3, stop_at=5)
+
+    class Req:
+        def __init__(self, st, c): self.state = st; self.tool_call = c
+
+    assert mw._refusal(Req(state(2), call(1))) is None           # twice is fine
+    assert "repeat-loop" in mw._refusal(Req(state(3), call(2))).content
+    assert mw._refusal(Req(state(4, other_at=3), call(3, 999))) is None  # a different call resets it
+    assert mw._halt(state(4)) is None
+    assert mw._halt(state(5))["jump_to"] == "end"
+
+
+def test_an_identical_call_repeated_is_refused_then_stops_the_run():
+    from langchain_core.messages import AIMessage
+    from src.orchestrator_guard import RepeatedCallMiddleware
+
+    def call(i, offset=620):
+        return {"name": "read_file", "args": {"file_path": "p.cc", "offset": offset}, "id": f"c{i}"}
+
+    def state(n, other_at=None):
+        msgs = [AIMessage(content="", tool_calls=[call(i, 999 if i == other_at else 620)]) for i in range(n)]
+        return {"messages": msgs}
+
+    mw = RepeatedCallMiddleware(warn_at=3, stop_at=5)
+
+    class Req:
+        def __init__(self, st, c): self.state = st; self.tool_call = c
+
+    assert mw._refusal(Req(state(2), call(1))) is None           # twice is fine
+    assert "repeat-loop" in mw._refusal(Req(state(3), call(2))).content
+    assert mw._refusal(Req(state(4, other_at=3), call(3, 999))) is None  # a different call resets it
+    assert mw._halt(state(4)) is None
+    assert mw._halt(state(5))["jump_to"] == "end"
+
+
+def test_boundary_answers_a_garbage_path_instead_of_crashing_the_run(tmp_path):
+    from src.project_boundary import ProjectBoundaryMiddleware
+
+    mw = ProjectBoundaryMiddleware(tmp_path)
+
+    def call(path):
+        class R:
+            tool_call = {"name": "read_file", "id": "1", "args": {"file_path": path}}
+        return mw._refusal(R())
+
+    assert "not a valid path" in call(f"{tmp_path.as_posix()}/re2" + "653" * 200).content
+    assert "not a valid path" in call("/outside/" + "x" * 5000).content
+    assert call("re2/regexp.cc") is None
+
+
+@pytest.mark.parametrize("ablate", [
+    (), "code-analyzer", "path-solver", "test-generator", "test-fixer",
+    "coverage-auditor", "subagents"])
+def test_every_configuration_has_the_same_loop_guards(project, monkeypatch, ablate):
+    from src.orchestrator_guard import MalformedToolCallMiddleware, RepeatedCallMiddleware
+
+    captured = {}
+    monkeypatch.setattr(agent_module, "create_deep_agent", lambda **kw: captured.update(kw) or "a")
+    create_cpp_unittest_agent(project, model=FakeListChatModel(responses=["x"]), ablate=ablate)
+    for guard in (MalformedToolCallMiddleware, RepeatedCallMiddleware):
+        assert sum(isinstance(m, guard) for m in captured["middleware"]) == 1

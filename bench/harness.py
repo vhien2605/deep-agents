@@ -18,7 +18,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bench import metrics, projects, repair
+from bench import metrics, projects, repair, rules
 
 COMPILE_TIMEOUT_S = 300
 RUN_TIMEOUT_S = 120
@@ -522,6 +522,8 @@ def _compile_with_pruning(
     max_repair_rounds: int = 0,
     repair_log: list | None = None,
     focal_source: Path | None = None,
+    cw_rules: bool = False,
+    rules_log: list | None = None,
 ) -> tuple[CommandResult, str, set[str], list[dict]]:
     """Compile, dropping rejected cases and retrying.
 
@@ -534,24 +536,53 @@ def _compile_with_pruning(
     attempts: list[dict] = []
     pruned_file = work_dir / f"pruned_{test_file.name}"
     repaired_file = work_dir / f"repaired_{test_file.name}"
+    rules_file = work_dir / f"rules_{test_file.name}"
     repairs_used = 0
 
     current_file = test_file
-    for round_index in range(MAX_COMPILE_ROUNDS + 1):
+
+    def apply_rules(fixed: str, fired: list[str], phase: int) -> bool:
+        """Adopt a rule-based rewrite of the file, if a rule changed anything."""
+        nonlocal source, current_file
+        if not fired:
+            return False
+        if rules_log is not None:
+            rules_log.append({"phase": phase, "rules": fired})
+        source = fixed
+        rules_file.write_text(fixed, encoding="utf-8")
+        current_file = rules_file
+        return True
+
+    # CITYWALK's order (paper 2.6.2): phase 1 before the first compile, phase 2
+    # after the first failure, then one LLM round, then whatever still refuses
+    # to compile is dropped. Neither rule phase spends a pruning round.
+    if cw_rules:
+        focal_text = (focal_source.read_text(errors="replace")
+                      if focal_source is not None and focal_source.is_file() else "")
+        apply_rules(*rules.phase1(source, focal_text), phase=1)
+    phase2_pending = cw_rules
+
+    round_index = 0
+    while True:
         result = run(
             compile_command(project, current_file, binary, focal_source),
             work_dir, COMPILE_TIMEOUT_S,
         )
         attempts.append({
-            "round": round_index,
+            "round": len(attempts),
             "exit_code": result.exit_code,
             "dropped_so_far": sorted(dropped),
             "stderr_head": result.stderr[:1500],
         })
         if result.ok:
             return result, source, dropped, attempts
+        if phase2_pending:
+            phase2_pending = False
+            if apply_rules(*rules.phase2(source, result.output, current_file.name), phase=2):
+                continue
         if round_index == MAX_COMPILE_ROUNDS:
             return result, source, dropped, attempts
+        round_index += 1
 
         # Repair before pruning: the paper's order is fix first, and only then
         # drop whatever still refuses to compile. Pruning first would discard
@@ -581,7 +612,6 @@ def _compile_with_pruning(
             return result, source, dropped, attempts
         pruned_file.write_text(source, encoding="utf-8")
         current_file = pruned_file
-    return result, source, dropped, attempts
 
 
 def _gcda_for(build_dir: Path, focal_file: str) -> Path | None:
@@ -644,7 +674,62 @@ def _run_instrumented(binary: Path, work_dir: Path, gtest_json: Path) -> tuple:
     return result, profraw
 
 
-def _llvm_export(binary: Path, profraw: Path, focal_file: str,
+def parse_gtest_list(text: str) -> list[str]:
+    """Case names ("Suite.Name") from `--gtest_list_tests` output.
+
+    Suites start in column 0 and end with a dot; their cases are indented. A
+    trailing `# GetParam() = ...` comment is dropped. Lines that are neither,
+    such as gtest_main's "Running main() from ..." banner, are skipped.
+    """
+    names: list[str] = []
+    suite = ""
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        token = line.split("#", 1)[0].strip()
+        if not line[0].isspace():
+            suite = token if token.endswith(".") else ""
+        elif suite and token:
+            names.append(suite + token)
+    return names
+
+
+def _run_isolated(binary: Path, work_dir: Path, cases: list[str]) -> tuple:
+    """Run each case in its own process, after the whole binary crashed.
+
+    One case that aborts (a failed assert or a fatal log in the project's
+    debug build) kills the binary before it writes its gtest report or its
+    coverage profile, so every other case would be scored as failed and the
+    method as uncovered. Running the cases one at a time confines the crash to
+    the case that causes it. Returns (passed, failed, profraws).
+    """
+    passed = 0
+    failed: list[dict] = []
+    profraws: list[Path] = []
+    for index, name in enumerate(cases):
+        profraw = work_dir / f"{binary.stem}.case{index}.profraw"
+        report = work_dir / f"{binary.stem}.case{index}.json"
+        profraw.unlink(missing_ok=True)
+        report.unlink(missing_ok=True)
+        env = dict(os.environ)
+        env["LLVM_PROFILE_FILE"] = str(profraw)
+        executed = run(
+            [str(binary), f"--gtest_filter={name}", f"--gtest_output=json:{report}"],
+            work_dir, RUN_TIMEOUT_S, env=env,
+        )
+        parsed = (metrics.parse_gtest_json(report.read_text(errors="replace"))
+                  if report.is_file() else {"total": 0, "passed": 0})
+        if parsed["total"] >= 1 and parsed["passed"] == parsed["total"]:
+            passed += 1
+        else:
+            failed.append({"case": name, "exit_code": executed.exit_code,
+                           "output_tail": executed.output[-300:]})
+        if profraw.is_file():
+            profraws.append(profraw)
+    return passed, failed, profraws
+
+
+def _llvm_export(binary: Path, profraw, focal_file: str,
                  project_root: Path, work_dir: Path) -> dict:
     """Coverage of the focal source as `llvm-cov export` JSON.
 
@@ -654,11 +739,13 @@ def _llvm_export(binary: Path, profraw: Path, focal_file: str,
     translation unit linked into the binary, which for a project the size of
     mlx is tens of megabytes per method.
     """
-    if not profraw.is_file():
+    # One profile from a whole-binary run, or one per case from an isolated run.
+    profiles = [p for p in (profraw if isinstance(profraw, list) else [profraw]) if p.is_file()]
+    if not profiles:
         return {}
-    profdata = profraw.with_suffix(".profdata")
+    profdata = profiles[0].with_suffix(".profdata")
     merged = run(
-        ["llvm-profdata", "merge", "-sparse", str(profraw), "-o", str(profdata)],
+        ["llvm-profdata", "merge", "-sparse", *map(str, profiles), "-o", str(profdata)],
         work_dir, RUN_TIMEOUT_S,
     )
     if not merged.ok or not profdata.is_file():
@@ -745,8 +832,14 @@ def evaluate_test_file(
     work_dir: Path,
     repair_model=None,
     max_repair_rounds: int = 0,
+    cw_rules: bool = False,
+    isolate_crashes: bool = False,
 ) -> EvalResult:
-    """Compile, run, and measure coverage for one generated test file."""
+    """Compile, run, and measure coverage for one generated test file.
+
+    With `isolate_crashes`, a binary that dies without writing its gtest report
+    is run again one case at a time (see `_run_isolated`).
+    """
     work_dir.mkdir(parents=True, exist_ok=True)
     source = test_file.read_text(errors="replace")
     result = EvalResult(
@@ -762,10 +855,11 @@ def evaluate_test_file(
 
     binary = work_dir / f"{test_file.stem}_runner"
     repair_log: list[dict] = []
+    rules_log: list[dict] = []
     compiled, final_source, dropped, attempts = _compile_with_pruning(
         project, test_file, binary, work_dir,
         repair_model=repair_model, max_repair_rounds=max_repair_rounds,
-        repair_log=repair_log,
+        repair_log=repair_log, cw_rules=cw_rules, rules_log=rules_log,
         # A generated test that #includes the source under test already carries
         # its definitions; naming the file again would be a second translation
         # unit for the same symbols and every one of them collides.
@@ -774,6 +868,7 @@ def evaluate_test_file(
     )
     result.detail["compile_attempts"] = attempts
     result.detail["repairs"] = repair_log
+    result.detail["rules"] = rules_log
     result.detail["dropped_cases"] = sorted(dropped)
 
     if not compiled.ok:
@@ -785,8 +880,8 @@ def evaluate_test_file(
 
     surviving = metrics.count_gtest_cases(final_source)
     result.n_cases_compiled = len(surviving)
-    if repair_log:
-        # A repair round may add or remove cases; CSR is measured against what
+    if repair_log or rules_log:
+        # A repair round or a rule may add or remove cases; CSR is measured against what
         # the generator originally wrote, so n_cases stays as first counted and
         # compiled cases are capped at it.
         result.n_cases_compiled = min(result.n_cases_compiled, result.n_cases)
@@ -819,6 +914,20 @@ def evaluate_test_file(
     else:
         # No report at all: the binary crashed before writing it.
         result.n_cases_passed = 0
+        cases = []
+        if isolate_crashes:
+            listed = run([str(binary), "--gtest_list_tests"], work_dir, RUN_TIMEOUT_S)
+            cases = [c for c in parse_gtest_list(listed.stdout) if "DISABLED_" not in c]
+        if cases:
+            passed, failed, profraw = _run_isolated(binary, work_dir, cases)
+            result.n_cases_passed = passed
+            result.detail["isolated_run"] = {
+                "cases": len(cases), "passed": passed, "failed": failed[:50],
+            }
+            if len(cases) < result.n_cases_compiled:
+                result.detail["cases_excluded_by_preprocessor"] = (
+                    result.n_cases_compiled - len(cases))
+                result.n_cases_compiled = len(cases)
 
     if result.n_cases_passed < result.n_cases_compiled and not result.error_category:
         result.error_category, result.error_first_line = metrics.classify_error(

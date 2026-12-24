@@ -91,6 +91,15 @@ def _add_selection_args(parser: argparse.ArgumentParser) -> None:
                         help="Restrict the focal set the way CITYWALK does: drop "
                              "private/protected members and the files its evaluator "
                              "skips by name. Free functions are kept.")
+    parser.add_argument("--citywalk-skip-static", action="store_true",
+                        help="Drop methods CITYWALK never generated tests for: its "
+                             "run.py skips any whose declaration text contains "
+                             "'static' (a text rule, applied as they apply it).")
+    parser.add_argument("--only-keys", default="",
+                        help="JSON file listing exact focal methods to keep, each as "
+                             "'<file>::<name>@<start_line>' (FocalMethod.key). Use it to "
+                             "run a precise set, such as the methods a comparison "
+                             "study has that a previous sweep missed.")
     parser.add_argument("--paper-sample", action="store_true",
                         help="Draw as many methods as Table 3 of the paper reports "
                              "for this project. The paper does not publish which "
@@ -113,6 +122,31 @@ def _selection_from(args) -> list[FocalMethod]:
             and is_citywalk_focal(m.name, access)
         ]
         print(f"citywalk focal set: {len(methods)}/{before}", file=sys.stderr)
+
+    if getattr(args, "citywalk_skip_static", False):
+        from bench.discover import is_citywalk_static
+
+        before = len(methods)
+        sources: dict[str, list[str]] = {}
+        kept = []
+        for m in methods:
+            if m.file not in sources:
+                sources[m.file] = (project / m.file).read_text(
+                    encoding="utf-8", errors="replace").splitlines(keepends=True)
+            if not is_citywalk_static(sources[m.file], m):
+                kept.append(m)
+        methods = kept
+        print(f"citywalk skip-static: {len(methods)}/{before}", file=sys.stderr)
+
+    only_keys = getattr(args, "only_keys", "")
+    if only_keys:
+        import json
+
+        wanted = set(json.loads(Path(only_keys).read_text(encoding="utf-8")))
+        methods = [m for m in methods if m.key in wanted]
+        missing = wanted - {m.key for m in methods}
+        print(f"only-keys: kept {len(methods)}/{len(wanted)}"
+              + (f", not found: {sorted(missing)[:5]}" if missing else ""), file=sys.stderr)
 
     sample = args.sample
     if getattr(args, "paper_sample", False):
@@ -264,6 +298,7 @@ def _failed_from_manifest(
 
 def cmd_gen(args) -> int:
     project = Path(args.project).resolve()
+    args.no_agent_fix = getattr(args, "no_agent_fix", False)
     out_dir = Path(args.out).resolve()
 
     retry_pairs: list[tuple[int, FocalMethod]] = []
@@ -275,6 +310,13 @@ def cmd_gen(args) -> int:
         retry_pairs = _failed_from_manifest(
             out_dir, getattr(args, "retry_cause", "") or ""
         )
+        # A pass that was stopped part-way leaves methods with no row at all.
+        # They have no recorded error to match, but they still need to run.
+        have = {e["index"] for e in _read_manifest(out_dir)["entries"]}
+        retry_pairs += [
+            (i, m) for i, m in enumerate(_selection_from(args)) if i not in have
+        ]
+        retry_pairs.sort(key=lambda pair: pair[0])
         if not retry_pairs:
             print("no failed methods to retry", file=sys.stderr)
             return 0
@@ -282,6 +324,21 @@ def cmd_gen(args) -> int:
         print(f"retrying {len(selected)} previously failed methods", file=sys.stderr)
     else:
         selected = _selection_from(args)
+        if getattr(args, "only_missing", False) and (out_dir / "manifest.json").is_file():
+            # Resume an interrupted pass: methods with a row (success or not)
+            # are left alone, the rest keep the index they would have had.
+            rows = _read_manifest(out_dir)["entries"]
+            have = {e["index"] for e in rows}
+            for e in rows:
+                if e["focal"]["name"] != selected[e["index"]].name:
+                    print("selection differs from the manifest; not resuming", file=sys.stderr)
+                    return 1
+            retry_pairs = [(i, m) for i, m in enumerate(selected) if i not in have]
+            if not retry_pairs:
+                print("no missing methods", file=sys.stderr)
+                return 0
+            selected = [m for _, m in retry_pairs]
+            print(f"resuming: {len(have)} done, {len(selected)} to run", file=sys.stderr)
     if not selected:
         print("nothing selected", file=sys.stderr)
         return 1
@@ -292,7 +349,14 @@ def cmd_gen(args) -> int:
         DEFAULT_RECURSION_LIMIT, LLM_MODEL, LLM_TEMPERATURE, LLM_TIMEOUT_SECONDS,
     )
 
-    agent = create_cpp_unittest_agent(project, coverage_target=args.coverage)
+    allow_build = not args.no_agent_fix
+    from src.agent import parse_ablation
+
+    ablate = parse_ablation(getattr(args, "ablate", ""))
+    agent = create_cpp_unittest_agent(
+        project, coverage_target=args.coverage, with_build_tools=allow_build,
+        once_per_subagent=not allow_build, ablate=ablate,
+    )
     recursion_limit = args.recursion_limit or DEFAULT_RECURSION_LIMIT
     # Recorded with the sweep so the table can state the sampling conditions it
     # was produced under — the numbers are meaningless without them.
@@ -301,6 +365,9 @@ def cmd_gen(args) -> int:
         "temperature": LLM_TEMPERATURE,
         "request_timeout_s": LLM_TIMEOUT_SECONDS,
         "recursion_limit": recursion_limit,
+        "agent_may_build": allow_build,
+        "once_per_subagent": not allow_build,
+        "ablate": sorted(ablate),
         "repair_rounds": getattr(args, "repair_rounds", 0),
         "selection": {
             "filter_file": args.filter_file, "filter_method": args.filter_method,
@@ -311,6 +378,7 @@ def cmd_gen(args) -> int:
             # are in the set, so a table cannot be compared against another
             # without knowing whether they were on.
             "citywalk_focal": getattr(args, "citywalk_focal", False),
+            "citywalk_skip_static": getattr(args, "citywalk_skip_static", False),
             "paper_sample": getattr(args, "paper_sample", False),
             "selected_count": len(selected),
         },
@@ -333,12 +401,16 @@ def cmd_gen(args) -> int:
     lock = threading.Lock()
     done = 0
 
-    # Worker 0 uses the project itself; the rest get private copies so two
-    # agents never run a build in the same tree. One agent per workspace, since
-    # an agent is bound to the tree it was built for.
+    # Worker 0 uses the project itself; the rest get private copies. One agent
+    # per workspace, since an agent is bound to the tree it was built for.
     local = threading.local()
     worker_ids = itertools.count()
-    share_workspace = workers == 1
+    # Private copies exist so two agents cannot run a build in the same tree.
+    # Without the build tools there is nothing to collide over — each method
+    # writes its own uniquely named test file — so every worker shares the
+    # project directly. That saves a copy per worker, which for mlx at 319 MB
+    # and 32 workers would be 10 GB of disk and minutes of start-up.
+    share_workspace = workers == 1 or not allow_build
     workspaces: dict[int, tuple[Path, object]] = (
         {0: (project, agent)} if share_workspace else {}
     )
@@ -350,7 +422,11 @@ def cmd_gen(args) -> int:
             workspace = _worker_workspace(out_dir, project, worker_id)
             workspaces[worker_id] = (
                 workspace,
-                create_cpp_unittest_agent(workspace, coverage_target=args.coverage),
+                create_cpp_unittest_agent(
+                    workspace, coverage_target=args.coverage,
+                    with_build_tools=allow_build,
+                    once_per_subagent=not allow_build, ablate=ablate,
+                ),
             )
         return workspaces[worker_id]
 
@@ -367,7 +443,8 @@ def cmd_gen(args) -> int:
                 local.workspace, local.agent = agent_for(local.worker_id)
         result = runner.generate_for_method(
             local.agent, local.workspace, focal, index,
-            recursion_limit=recursion_limit,
+            recursion_limit=recursion_limit, allow_build=allow_build,
+            ablate=ablate,
         )
         stored = generated_dir / result.output_path.name
         if result.wrote_file:
@@ -380,11 +457,18 @@ def cmd_gen(args) -> int:
             "total_tokens": result.total_tokens,
             "input_tokens": result.input_tokens,
             "output_tokens": result.output_tokens,
+            "all_total_tokens": result.all_total_tokens,
+            "all_input_tokens": result.all_input_tokens,
+            "all_output_tokens": result.all_output_tokens,
             "duration_s": result.duration_s,
             "fix_phase": result.fix_phase,
             "model": result.model,
             "error": result.error,
             "tool_calls": result.tool_calls,
+            "delegations": result.delegations,
+            "nudges": result.nudges,
+            "final_message": result.final_message,
+            "trace_tail": result.trace_tail,
         }
         status = "ok" if result.wrote_file else f"NO FILE ({result.error or 'agent wrote nothing'})"
         with lock:
@@ -442,6 +526,11 @@ def cmd_eval(args) -> int:
         print("ERROR: GoogleTest headers not found", file=sys.stderr)
         return 2
 
+    # CITYWALK's two rule-based phases run before its one LLM round, so they are
+    # on by default; --no-cw-rules reproduces rows scored without them.
+    cw_rules = not getattr(args, "no_cw_rules", False)
+    print(f"cw rules (phase 1 + 2): {'on' if cw_rules else 'off'}", file=sys.stderr)
+
     repair_model = None
     if args.repair_rounds > 0:
         from src.llm import build_chat_model
@@ -498,6 +587,8 @@ def cmd_eval(args) -> int:
                 project_build, test_file, focal["file"], focal["start_line"],
                 focal["end_line"], work_dir,
                 repair_model=repair_model, max_repair_rounds=args.repair_rounds,
+                cw_rules=cw_rules,
+                isolate_crashes=getattr(args, "isolate_crashes", False),
             )
             row.n_cases = evaluated.n_cases
             row.n_cases_compiled = evaluated.n_cases_compiled
@@ -673,6 +764,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Coverage target passed to the agent's prompt.")
     p_gen.add_argument("--recursion-limit", type=int, default=0,
                        help="Override the agent's LangGraph step budget.")
+    p_gen.add_argument("--only-missing", action="store_true",
+                       help="Resume an interrupted pass: run only the selected "
+                            "methods that have no row in the manifest yet.")
     p_gen.add_argument("--retry-failed", action="store_true",
                        help="Re-run only the methods a previous sweep failed to "
                             "produce a file for, reusing their indices and merging "
@@ -685,6 +779,14 @@ def build_parser() -> argparse.ArgumentParser:
                             "A timed-out request is a measurement fault and "
                             "should be re-run; an exhausted step budget is a "
                             "result and should not.")
+    p_gen.add_argument("--no-agent-fix", action="store_true",
+                       help="Withhold the compiler from the agent so it cannot repair "
+                            "its own output. Use with `eval --repair-rounds 1` to "
+                            "reproduce the CITYWALK repair budget.")
+    p_gen.add_argument("--ablate", default="",
+                       help="Ablation study: comma-separated components to remove, from "
+                            "code-analyzer, path-solver, test-generator, test-fixer, coverage-auditor, "
+                            "or 'subagents' for one agent holding every tool.")
     p_gen.add_argument("--workers", type=int, default=1,
                        help="Generate this many methods concurrently. Each worker "
                             "gets a private copy of the project.")
@@ -704,10 +806,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--build-dir", default="", help="Reuse an existing instrumented build.")
     p_eval.add_argument("--cmake-arg", action="append",
                         help="Extra -D argument for the CMake configure step (repeatable).")
+    p_eval.add_argument("--no-cw-rules", action="store_true",
+                        help="Skip CITYWALK's two rule-based fixing phases (include "
+                             "merge, main removal, brace closing; did-you-mean and "
+                             "missing-include fixes). On by default.")
     p_eval.add_argument("--repair-rounds", type=int, default=0,
                         help="LLM repair rounds for a file that fails to compile "
                              "(CITYWALK uses 1). Compilation errors only; assertion "
                              "failures are never repaired.")
+    p_eval.add_argument("--isolate-crashes", action="store_true",
+                        help="When a test binary crashes before writing its gtest report "
+                             "(e.g. an assert in the project's debug build), run its "
+                             "cases one at a time so the crash costs only the case "
+                             "that causes it.")
     p_eval.add_argument("--resume", action="store_true",
                         help="Keep rows already in rows.jsonl and only measure the rest.")
     p_eval.set_defaults(func=cmd_eval)
@@ -788,7 +899,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--coverage", type=float, default=100.0)
     p_run.add_argument("--recursion-limit", type=int, default=0)
     p_run.add_argument("--workers", type=int, default=1)
+    p_run.add_argument("--ablate", default="")
+    p_run.add_argument("--no-agent-fix", action="store_true")
     p_run.add_argument("--repair-rounds", type=int, default=0)
+    p_run.add_argument("--no-cw-rules", action="store_true")
     p_run.add_argument("--std", default="c++17")
     p_run.add_argument("--jobs", type=int, default=0)
     p_run.add_argument("--build-dir", default="")

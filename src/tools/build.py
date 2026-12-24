@@ -146,16 +146,18 @@ def make_build_tools(project_root: Path) -> list:
         return run_in_project(project_root, cmd)
 
     @tool
-    def run_test_binary(binary_path: str, args: str = "") -> str:
+    def run_test_binary(binary_path: str, extra_args: str = "") -> str:
         """Execute a built test binary (path relative to the project root) and
         return its exit code and output. Use after a successful build when you
         want to run the tests directly instead of via `make test`.
+        `extra_args` is a single string of command-line arguments (not `args`:
+        that name clashes with LangChain's tool-call plumbing).
         """
         binary = Path(binary_path)
         full = binary if binary.is_absolute() else project_root / binary
         if not full.is_file():
             return f"ERROR: binary not found: {full}"
-        cmd = [str(full)] + (args.split() if args else [])
+        cmd = [str(full)] + (extra_args.split() if extra_args else [])
         return run_in_project(project_root, cmd)
 
     return [make_target, run_command, run_test_binary]

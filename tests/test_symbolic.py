@@ -312,3 +312,45 @@ def test_tools_report_bad_input_instead_of_raising(tools):
     assert tools["extract_path_conditions"].invoke(
         {"file_path": "classify.py", "function_name": "nope"}
     ).startswith("ERROR")
+
+
+def test_concurrent_solves_are_serialised():
+    """A model turn fires many solve_path_constraints calls on parallel threads;
+    unserialised Z3 corrupts its refcounts and kills the process."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    spec = {
+        "vars": {"x": "Int", "y": "Int"},
+        "constraints": [{"name": "c", "expr": "And(x + y == 10, x > y)"}],
+    }
+
+    def work(_):
+        return symbolic.solve(dict(spec))["status"]
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        statuses = list(pool.map(work, range(200)))
+    assert set(statuses) == {"sat"}
+    assert symbolic._Z3_LOCK is not None
+
+
+def test_a_crashing_solver_process_becomes_an_error_result(tmp_path, monkeypatch):
+    """Z3 once SIGSEGVed the whole benchmark; now it can only kill its own child."""
+    from src import symbolic
+
+    crasher = tmp_path / "crash.py"
+    crasher.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+    monkeypatch.setattr(symbolic, "_SOLVER_PATH", crasher)
+    result = symbolic.solve({"variables": {}, "constraints": []})
+    assert result["status"] == "error"
+    assert "no result" in result["error"]
+
+
+def test_a_solver_that_never_finishes_is_stopped(tmp_path, monkeypatch):
+    from src import symbolic
+
+    hang = tmp_path / "hang.py"
+    hang.write_text("import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(symbolic, "_SOLVER_PATH", hang)
+    monkeypatch.setattr(symbolic, "_SOLVE_GRACE_S", 0.5)
+    result = symbolic.solve({"timeout_ms": 500})
+    assert result["status"] == "error" and "stopped" in result["error"]

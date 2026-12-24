@@ -177,8 +177,7 @@ def make_chat_tools(workspace: Path, model: BaseChatModel, recursion_limit: int)
 
         task = (
             f"Generate unit tests for this {language} project until line coverage "
-            f"of the production sources reaches at least {coverage_target}%. "
-            "Follow your workflow: analyze, generate, build & fix, measure, iterate."
+            f"of the production sources reaches at least {coverage_target}%."
         )
         if instructions.strip():
             task += f"\n\nAdditional instructions: {instructions.strip()}"

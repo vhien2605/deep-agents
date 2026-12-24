@@ -35,11 +35,11 @@ main.py (CLI)
         └── coverage-auditor — đo lcov, liệt kê hàm/dòng chưa cover
 ```
 
-Orchestrator lập kế hoạch bằng todo list (`TodoListMiddleware` của LangChain, được `src/agent.py` đăng ký tường minh — từ deepagents 0.7 nó không còn mặc định), giao việc cho từng subagent, và lặp bước 3–6 nhắm vào phần code chưa cover.
+Orchestrator lập kế hoạch bằng todo list (`TodoListMiddleware` của LangChain, được `src/agent.py` đăng ký tường minh — từ deepagents 0.7 nó không còn mặc định), và sau mỗi báo cáo tự quyết định gọi subagent nào tiếp theo. Không có thứ tự bước cố định; prompt chỉ nêu khi nào nên gọi từng subagent và điều kiện phải đạt khi kết thúc.
 
 ### Symbolic execution trong luồng
 
-Với mọi hàm có `branch_count > 0`, bước SOLVE chạy **trước** khi sinh test:
+Với các nhánh khó tìm input bằng cách đọc code, orchestrator có thể gọi path-solver:
 `solve_branch_inputs` phân tích AST, dựng path condition của từng nhánh, dịch
 sang cú pháp Z3 và giải. Kết quả có ba dạng — `sat` (input cụ thể để đi vào
 nhánh), `unsat` (nhánh **không thể tới được** → dead code, không viết test), và
@@ -203,9 +203,7 @@ lại để tham khảo và tái hiện, **không** thuộc extension — extens
 [`bench/README.md`](bench/README.md) cho các lệnh và ý nghĩa các cột; nó có `bench/Dockerfile`
 riêng (clang/llvm-cov, gcovr).
 
-Lưu ý: `TASK_TEMPLATE` của nó quy định từng bước cho một task một hàm và bảo agent dừng khi viết
-xong file, nên không chạy hết quy trình giao việc cho các subagent (dùng dòng delegation do
-`main.py` in ra để kiểm tra mức giao việc).
+Các thực nghiệm của khóa luận được liệt kê trong [`bench/README-kltn.md`](bench/README-kltn.md).
 
 ## Test
 

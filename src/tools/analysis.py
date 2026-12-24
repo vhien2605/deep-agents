@@ -84,8 +84,36 @@ def _function_name(fn_node: Node, lang: str) -> str:
         if decl.type == "function_declarator":
             inner = decl.child_by_field_name("declarator")
             return _node_text(inner) if inner is not None else _node_text(decl)
-        decl = decl.child_by_field_name("declarator")
+        conversion = _conversion_operator_name(decl)
+        if conversion is not None:
+            return conversion
+        nxt = decl.child_by_field_name("declarator")
+        if nxt is None:
+            # `Value& f()` / `Value&& f()` wrap the function declarator in a
+            # reference_declarator that carries no `declarator` field.
+            nxt = next(
+                (c for c in decl.named_children if c.type.endswith("declarator")),
+                None,
+            )
+        decl = nxt
     return "<unknown>"
+
+
+def _conversion_operator_name(decl: Node) -> str | None:
+    """`Value::operator bool` for a conversion operator, else None.
+
+    tree-sitter parses `Value::operator bool() const` as a qualified name
+    holding an operator_cast, with no function_declarator around it.
+    """
+    for child in decl.named_children:
+        if child.type == "operator_cast":
+            params = next(
+                (c for c in child.named_children if c.type == "abstract_function_declarator"),
+                None,
+            )
+            end = params.start_byte if params is not None else decl.end_byte
+            return decl.text[: end - decl.start_byte].decode("utf8", errors="replace").strip()
+    return None
 
 
 def _qualified_name(fn_node: Node, lang: str) -> str:

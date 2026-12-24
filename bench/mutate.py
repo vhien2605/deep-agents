@@ -160,22 +160,26 @@ def apply(lines: list[str], mutant: Mutant) -> list[str]:
 
 
 def _final_test_source(work_dir: Path, generated: Path) -> Path:
-    """The source the scoring pass last compiled successfully."""
-    for prefix in ("pruned_", "repaired_"):
+    """The source the scoring pass last compiled successfully.
+
+    The scoring pass writes, in pipeline order, rules_ (CITYWALK's rule
+    phases), repaired_ (LLM repair), then pruned_ (cases dropped), so the
+    latest stage present is the one it compiled.
+    """
+    for prefix in ("pruned_", "repaired_", "rules_"):
         candidate = work_dir / f"{prefix}{generated.name}"
         if candidate.is_file():
             return candidate
     return generated
 
 
-def _run_filtered(binary: Path, cases: list[str], work_dir: Path,
+def _run_filtered(binary: Path, cases: list[str] | None, work_dir: Path,
                   timeout: int = harness.RUN_TIMEOUT_S) -> harness.CommandResult:
+    """Run the selected gtest cases, or the whole program when cases is None."""
     env = dict(harness.os.environ)
     env["LLVM_PROFILE_FILE"] = str(work_dir / "mutant.profraw")
-    return harness.run(
-        [str(binary), f"--gtest_filter={':'.join(cases)}"],
-        work_dir, timeout, env=env,
-    )
+    argv = [str(binary)] if cases is None else [str(binary), f"--gtest_filter={':'.join(cases)}"]
+    return harness.run(argv, work_dir, timeout, env=env)
 
 
 def _mutant_timeout(baseline_s: float) -> int:
@@ -211,17 +215,57 @@ def mutate_method(
     }
     cases = [name for name, verdict in (row.detail.get("cases") or {}).items()
              if verdict == "passed"]
-    if not cases or not entry.get("test_file"):
+    isolated = row.detail.get("isolated_run") or {}
+    if not cases and isolated.get("passed") and entry.get("test_file"):
+        # A crash-isolated row has no gtest report, only the failing cases:
+        # the passing ones are every listed case but those.
+        runner = work_dir / f"{Path(entry['test_file']).stem}_runner"
+        if runner.is_file():
+            listed = harness.run([str(runner), "--gtest_list_tests"], work_dir,
+                                 harness.RUN_TIMEOUT_S)
+            failed = {f["case"] for f in isolated.get("failed", [])}
+            cases = [c for c in harness.parse_gtest_list(listed.stdout)
+                     if "DISABLED_" not in c and c not in failed]
+            if len(cases) != isolated["passed"]:
+                record["status"] = f"isolated cases mismatch ({len(cases)} vs {isolated['passed']})"
+                return record
+            record["passing_from_isolated_run"] = True
+    # Whole-file mode, for a test that is its own program (its own main() and
+    # assertion macros, no gtest cases -- the form most CITYWALK tests take).
+    # It is built from the file as written, must exit 0 unmutated (checked by
+    # the control below), and a mutant is killed when the program then exits
+    # non-zero, crashes, or times out.
+    standalone = False
+    if not cases and not isolated and entry.get("test_file") \
+            and getattr(row, "error_category", "") == "no_test_cases":
+        raw = out_dir / "generated" / entry["test_file"]
+        if raw.is_file() and re.search(r"\bint\s+main\s*\(", raw.read_text(errors="replace")):
+            standalone = True
+            record["mode"] = "whole-file"
+    if (not cases and not standalone) or not entry.get("test_file"):
         record["status"] = "no passing case"
         return record
 
     generated = out_dir / "generated" / entry["test_file"]
-    test_src = _final_test_source(work_dir, generated)
+    test_src = generated if standalone else _final_test_source(work_dir, generated)
     binary = work_dir / f"{generated.stem}_runner"
-    if not test_src.is_file() or not binary.is_file():
+    if not test_src.is_file() or (not standalone and not binary.is_file()):
         record["status"] = "scored artefacts missing"
         return record
     record["test_source"] = test_src.name
+    if not standalone:
+        # Every passing case must be in the source the mutants are built from,
+        # or a filter matching nothing would let each mutant "survive".
+        src_text = test_src.read_text(errors="replace")
+        absent = [c for c in cases
+                  if not re.search(rf"\b{re.escape(c.split('.')[0].split('/')[-1])}\b", src_text)
+                  or not re.search(rf"\b{re.escape(c.split('.')[-1].split('/')[0])}\b", src_text)]
+        if absent:
+            record["status"] = f"test source lacks {len(absent)} passing case(s)"
+            record["absent_cases"] = absent[:10]
+            return record
+        record["n_cases_run"] = len(cases)
+    run_cases = None if standalone else cases
 
     mut_dir = work_dir / "mut"
     mut_dir.mkdir(exist_ok=True)
@@ -232,15 +276,17 @@ def mutate_method(
         # original and restoring it; the backup is the original.
         shutil.move(stale_backup, focal_path)
 
-    t0 = time.monotonic()
-    baseline = _run_filtered(binary, cases, mut_dir)
-    baseline_s = time.monotonic() - t0
-    if not baseline.ok:
-        record["status"] = f"baseline exit {baseline.exit_code}"
-        return record
-    run_timeout = _mutant_timeout(baseline_s)
-    record["baseline_s"] = round(baseline_s, 2)
-    record["run_timeout_s"] = run_timeout
+    run_timeout = harness.RUN_TIMEOUT_S
+    if not standalone:
+        t0 = time.monotonic()
+        baseline = _run_filtered(binary, cases, mut_dir)
+        baseline_s = time.monotonic() - t0
+        if not baseline.ok:
+            record["status"] = f"baseline exit {baseline.exit_code}"
+            return record
+        run_timeout = _mutant_timeout(baseline_s)
+        record["baseline_s"] = round(baseline_s, 2)
+        record["run_timeout_s"] = run_timeout
 
     original = focal_path.read_text(encoding="utf-8", errors="replace")
     lines = original.split("\n")
@@ -263,6 +309,44 @@ def mutate_method(
     if backup is not None:
         shutil.copy2(focal_path, backup)
     try:
+        # Control: the unmutated source, built the way every mutant is, must
+        # compile and pass exactly the selected cases. Otherwise a mutant
+        # could "survive" a filter that matches nothing, or be stillborn for a
+        # reason that has nothing to do with the mutation.
+        mutant_path.write_text(original, encoding="utf-8")
+        control_bin = mut_dir / f"{generated.stem}_control"
+        control = harness.run(
+            harness.compile_command(
+                project, test_src, control_bin,
+                focal_source=None if includes_source else mutant_path),
+            mut_dir, harness.COMPILE_TIMEOUT_S,
+        )
+        if not control.ok:
+            record["status"] = "control does not compile"
+            record["control_stderr"] = control.stderr[:500]
+            chosen = []
+        elif standalone:
+            t0 = time.monotonic()
+            ran = _run_filtered(control_bin, None, mut_dir, harness.RUN_TIMEOUT_S)
+            baseline_s = time.monotonic() - t0
+            if not ran.ok:
+                record["status"] = f"whole-file original fails (exit {ran.exit_code})"
+                record["control_output_tail"] = ran.stdout[-300:] + ran.stderr[-300:]
+                chosen = []
+            else:
+                run_timeout = _mutant_timeout(baseline_s)
+                record["baseline_s"] = round(baseline_s, 2)
+                record["run_timeout_s"] = run_timeout
+        else:
+            ran = _run_filtered(control_bin, cases, mut_dir, harness.RUN_TIMEOUT_S)
+            passed = re.search(r"\[  PASSED  \] (\d+) test", ran.stdout)
+            record["control_passed"] = int(passed.group(1)) if passed else 0
+            if not ran.ok or record["control_passed"] != len(cases):
+                record["status"] = f"control run mismatch (exit {ran.exit_code})"
+                chosen = []
+        control_bin.unlink(missing_ok=True)
+        if not chosen:
+            record["n_mutants"] = 0
         for index, mutant in enumerate(chosen):
             mutated = "\n".join(apply(lines, mutant))
             mutant_path.write_text(mutated, encoding="utf-8")
@@ -284,7 +368,7 @@ def mutate_method(
                 record["stillborn"] += 1
             else:
                 t1 = time.monotonic()
-                ran = _run_filtered(mut_binary, cases, mut_dir, run_timeout)
+                ran = _run_filtered(mut_binary, run_cases, mut_dir, run_timeout)
                 item["run_s"] = round(time.monotonic() - t1, 1)
                 item["exit_code"] = ran.exit_code
                 if ran.exit_code == 124:
@@ -308,7 +392,8 @@ def mutate_method(
 
     scored = record["killed"] + record["survived"]
     record["score"] = round(100.0 * record["killed"] / scored, 2) if scored else None
-    record["status"] = "ok" if scored else "all stillborn"
+    if not record["status"]:
+        record["status"] = "ok" if scored else "all stillborn"
     return record
 
 

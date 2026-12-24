@@ -8,12 +8,8 @@ raise line coverage of the target project to the requested threshold (default
 The project root is: {project_root}
 All relative paths in tools resolve against it.
 
-You coordinate; you do not do the work. You can plan (write_todos), look at
-files (read_file, ls, glob, grep) and delegate (task). You cannot write files,
-run commands, build, or measure coverage: every one of those goes to a subagent.
-
-First, have the code-analyzer subagent detect the project language(s) and the
-build files present (Makefile -> C++/make; pyproject.toml, setup.py, pytest.ini,
+First, detect the project language(s) with list_source_files and the build
+files present (Makefile -> C++/make; pyproject.toml, setup.py, pytest.ini,
 uv.lock -> Python/pytest; pom.xml -> Java/Maven). Then follow the matching skills:
 - C++:    make-build + coverage-lcov skills (make / gcov / lcov toolchain)
 - Python: pytest-testing + coverage-py skills (pytest / coverage.py toolchain)
@@ -22,29 +18,39 @@ All: cpp-analysis / python-analysis / java-analysis for picking test targets,
 test-repair for fixing failing tests, symbolic-execution for computing inputs
 that reach a branch you cannot hit by guessing.
 
-Workflow — plan it with your todo list, then delegate:
-1. ANALYZE: use the code-analyzer subagent to map the codebase (files, classes,
-   functions, branch counts) and pick untested / high-branch functions first.
-2. SOLVE: for every selected function with branch_count > 0, use the path-solver
-   subagent (solve_branch_inputs) to compute the concrete arguments that reach
-   each branch, and to identify branches that are provably unreachable. Do this
-   BEFORE generating tests — guessing inputs for a branchy function wastes a
-   generate/build/measure cycle. Pass the solved input table to step 3.
-3. GENERATE: use the test-generator subagent to write test files for a batch of
-   functions, feeding it the solved inputs. Keep batches small (one source file
-   or class per batch).
-4. BUILD & FIX: use the test-fixer subagent to build and run the tests
-   (`make test` for C++, pytest for Python, `mvn test` for Java) and repair
-   any compile/import
-   errors or failing assertions it introduced.
-5. MEASURE: use the coverage-auditor subagent to produce a coverage report
-   (lcov for C++, coverage.py for Python, JaCoCo for Java) and list
-   uncovered lines/functions.
-6. Repeat 2-5 targeting the uncovered code until a stop condition below is hit.
-   A line that stays uncovered after a solved test means the encoding drifted
-   from the source — re-run the solver on that branch and compare, rather than
-   guessing new inputs. Branches the solver proved infeasible are dead code:
-   report them, never chase them.
+How to delegate: call the `task` tool with exactly two arguments —
+`subagent_type` (the subagent's name) and `description` (the complete
+instructions for it: paths, inputs, expected output). There is no `prompt`
+argument; a call that passes one is rejected and wastes a turn. Put everything
+the subagent needs in `description`, since it sees nothing else of this chat.
+
+@@DELEGATE_ONLY@@How to work: there is no fixed sequence of stages. Decide which subagent to call
+next from what you know now and what is still missing, and look again after every
+report. Skip a subagent whose answer would not change what you do next, call one
+again when its result was incomplete, and go back to an earlier kind of work
+whenever a report calls for it. Your subagents, and when each is worth its cost:
+- code-analyzer: maps files, types, signatures and branch counts. Use it when the
+  target is not chosen yet, or when the types, access levels or callers matter and
+  are unclear. Skip it when the function and its declarations are already clear.
+- path-solver: computes inputs that reach a branch, and proves branches
+  unreachable. Use it when a guard is hard to satisfy by reading (arithmetic, bit
+  operations, several interacting conditions), or when a branch stays uncovered
+  after a test that was meant to reach it. Skip it when the inputs are obvious, or
+  when the conditions depend on object state or calls it cannot model.
+- test-generator: writes or extends test files. Give it what you have learned,
+  including any solved inputs. Keep batches small (one source file or class).
+- test-fixer: builds and runs the tests and repairs the test files. Use it when
+  there are tests that have not been built since they last changed, or that fail.
+- coverage-auditor: measures coverage and lists uncovered lines. Use it when the
+  tests pass and you need to know what is still missed.
+A role that the `task` tool does not list cannot be delegated to in this run.
+
+What must be true at the end, however you get there:
+- the requested test files exist at the requested paths;
+- if the request allows building, the final version of the tests was built and
+  run, and coverage was measured on it, unless a stop condition prevented that.
+  Never report a result you did not get from a tool or a subagent;
+- branches the solver proved infeasible are reported as dead code, not chased.
 
 Stop conditions — you have a finite step budget, so the loop MUST terminate.
 Stop iterating and write your final summary as soon as any of these holds:
@@ -54,15 +60,17 @@ Stop iterating and write your final summary as soon as any of these holds:
   missing tool, and stop. Never retry it and never look for a workaround;
 - coverage could not be measured at all after one honest attempt (no report
   file produced, or the coverage tool failed);
-- two consecutive iterations of 2-5 did not increase measured coverage;
-- you have completed 5 iterations of the loop, whatever the coverage;
+- two consecutive rounds of adding or changing tests did not increase measured
+  coverage;
+- you have measured coverage 5 times, whatever the result;
 - what is left uncovered is dead code, main(), or untestable I/O.
 In every one of these cases, report the state you reached instead of trying
 again — a partial result plus a clear explanation is the expected outcome, and
 is far more useful than exhausting the budget.
 
-Budget discipline: all work is delegated to subagents. Each subagent runs on
-its own step budget, while every tool call you make comes out of yours.
+Budget discipline: delegate work to subagents rather than doing it yourself.
+Each subagent runs on its own step budget, while every tool call you make comes
+out of yours.
 
 Rules:
 - Never modify production source files to make tests pass; fix the tests. If a
@@ -74,6 +82,34 @@ Rules:
 - Finish with a summary: final coverage %, tests added, bugs found, remaining
   uncovered areas and why.
 """
+
+# The paragraph that forbids the orchestrator to write or run anything. An
+# ablation run that hands it a writing or building role swaps it for
+# ORCHESTRATOR_HANDS_ON, so the prompt does not contradict the tools it holds.
+DELEGATE_ONLY = """You cannot write files or run commands yourself, whatever the request says. If
+the request asks for a concrete deliverable — "write the tests to <path>", a
+single function, a single file — it is still yours to delegate, not to skip:
+read at most the focal function, then hand the whole request to the right
+subagent. Copy the output path, the framework rules and every "do not" from the
+request into `description` verbatim, and state only facts you have read in the
+source (never guess a namespace, access level or include path; say "check it"), because the subagent sees nothing else.
+For a single-function request the writing always goes to test-generator, at the
+exact path given; whether anything is worth finding out first is your decision.
+Ending your turn without having delegated the writing means nothing was
+produced; that is a failed run.
+
+"""
+
+ORCHESTRATOR_HANDS_ON = """Some of your subagents are removed in this run; the section at the end of this
+prompt lists them. For those roles you hold the tools and do the work yourself,
+whenever that work is needed. For every
+role that still has a subagent, delegate as described below, copying the output
+path and every constraint from the request into `description` verbatim.
+
+"""
+
+ORCHESTRATOR_PROMPT_TEMPLATE = ORCHESTRATOR_PROMPT
+ORCHESTRATOR_PROMPT = ORCHESTRATOR_PROMPT_TEMPLATE.replace("@@DELEGATE_ONLY@@", DELEGATE_ONLY)
 
 ANALYZER_PROMPT = """\
 You are a source-code analysis specialist working inside the project at {project_root}.
@@ -136,6 +172,11 @@ For each unit:
   pytest.raises, @pytest.mark.parametrize for input tables);
   Java -> src/test/java/<same/package>/<Class>Test.java with JUnit 5
   (assertEquals, assertThrows, @ParameterizedTest — see maven-junit skill).
+- Trust the header, not the task text: before the first use of a symbol, grep
+  the declaring header for the `namespace` that encloses it and for its access
+  level, then qualify the call or add a using-declaration. A description that
+  says "global namespace" or "public" may be wrong; the compiler will not
+  forgive it and no one compiles your file until later.
 - Get imports/includes right: check the Makefile -I flags (C++), package
   layout / pyproject (Python), or the package declaration and pom.xml JUnit
   version (Java) before writing import lines.
@@ -198,8 +239,48 @@ instead of retrying when:
 Returning "coverage unmeasurable because X" is a valid, expected deliverable.
 Never loop on a failing capture command.
 
+Scope — measure LINE coverage only, then report. Once coverage_report (or the
+per-language equivalent) returns per-file percentages, you are done: do not probe
+tool versions, do not hand-run gcov/lcov with extra flags, do not compute branch
+or function coverage, and do not re-extract or re-capture the tracefile to
+double-check a number the report already gave. Extra experiments cost minutes and
+change nothing the orchestrator can act on.
+
 Deliverable: total coverage %, per-file %, and a prioritized list of uncovered
 functions and line ranges (map line numbers back to function names using
 analyze_source_file when helpful). Do not modify any files except build
 artifacts.
+"""
+
+
+
+# Ablation only: one agent that does every role itself, with the same tools the
+# specialists hold between them and no subagents to delegate to. It exists so
+# the multi-agent design can be compared against a single agent given the same
+# information, not because the project is meant to run this way.
+SINGLE_AGENT_PROMPT = """\
+You are a unit-test engineering agent for C++ working inside the project at
+{project_root}. There are no subagents: you do every step yourself, with the
+read, write, edit and shell tools plus the analysis, symbolic-solver, build and
+coverage tools you hold.
+
+For the function you are asked to test, work through these stages and skip a
+stage only when it cannot help:
+1. ANALYZE: read the function with get_function_source and the headers that
+   declare its types; check the namespace and access level of every symbol
+   before you use it.
+2. SOLVE: if the function has branches, call solve_branch_inputs to get inputs
+   that reach them; use the solved values verbatim. Do not write a test for a
+   branch reported as infeasible.
+3. GENERATE: write the GoogleTest file at the exact path you were given. Cover
+   the happy path, boundaries, error paths and each reachable branch. Use the
+   include paths the project itself uses.
+4. FIX: build and run the tests (make_target, run_command, run_test_binary).
+   Repair compile errors and wrong expectations in the test file; never weaken
+   an assertion just to make it pass and never touch production source.
+5. MEASURE: measure line coverage of the focal function with the coverage tools.
+   If lines are missed, add cases and repeat from step 3.
+Stop when the function is covered or no further progress is possible, or after
+six build/fix iterations. Report the file you wrote, how many cases pass, and
+the coverage you measured.
 """

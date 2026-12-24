@@ -9,6 +9,7 @@ max_tokens cap is set for OpenAI-compatible endpoints, so a long test file is
 never truncated mid-file.
 """
 
+import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from src import config
@@ -42,12 +43,26 @@ def build_chat_model(*, streaming: bool = False) -> BaseChatModel:
     base_url = config.LLM_BASE_URL
     if provider == "openrouter" and not base_url:
         base_url = config.OPENROUTER_BASE_URL
-    return ChatOpenAI(
+    tls = {} if config.LLM_VERIFY_SSL else {
+        "http_client": httpx.Client(verify=False),
+        "http_async_client": httpx.AsyncClient(verify=False),
+    }
+    model_class, transport = ChatOpenAI, {"disable_streaming": not streaming}
+    if config.LLM_STREAMING and not streaming:
+        # Streams on the wire only, for gateways that cut silent requests; the
+        # caller still gets whole responses. The chat front end asks for real
+        # token streaming and must not be buffered.
+        from src.streaming_model import BufferedStreamingChatOpenAI
+
+        model_class, transport = BufferedStreamingChatOpenAI, {"streaming": True, "stream_usage": True}
+    return model_class(
         model=config.LLM_MODEL,
         base_url=base_url,
         api_key=config.LLM_API_KEY,
         **sampling,
+        **tls,
+        **transport,
         timeout=config.LLM_TIMEOUT_SECONDS,
+        max_retries=config.LLM_MAX_RETRIES,
         n=1,
-        disable_streaming=not streaming,
     )
